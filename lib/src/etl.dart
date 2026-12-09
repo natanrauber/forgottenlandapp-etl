@@ -57,7 +57,6 @@ class ETL implements IETL {
       int i = 0;
       bool retry = false;
       bool loadNext = false;
-
       do {
         await Future<void>.delayed(Duration(milliseconds: 500));
 
@@ -312,10 +311,14 @@ class ETL implements IETL {
 
     for (World world in worlds) {
       MyHttpResponse response;
-      int i = 1;
+      int attempts = 0;
 
       do {
+        if (attempts > 0) {
+          await Future<void>.delayed(Duration(seconds: attempts));
+        }
         response = await httpClient.get('${env[EnvVar.pathTibiaDataApi]}/world/$world');
+        attempts++;
         if (response.success) {
           Online aux = Online.fromJsonTibiaDataAPI(response.dataAsMap);
           aux.list.removeWhere((OnlineEntry e) => e.vocation != 'None' || (e.level ?? 0) < 10);
@@ -324,7 +327,11 @@ class ETL implements IETL {
           }
           online.list.addAll(aux.list);
         }
-      } while (!response.success && i != 5);
+      } while (!response.success && attempts < 5);
+
+      if (!response.success) {
+        throw Exception('Failed to fetch online players for world ${world.name} after $attempts attempts');
+      }
     }
 
     online.list.sort((OnlineEntry a, OnlineEntry b) => (b.level ?? 0).compareTo(a.level ?? 0));
