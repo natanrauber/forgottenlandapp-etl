@@ -57,6 +57,7 @@ class ETL implements IETL {
       int i = 0;
       bool retry = false;
       bool loadNext = false;
+      late MyHttpResponse response;
 
       do {
         await Future<void>.delayed(Duration(milliseconds: 500));
@@ -68,7 +69,7 @@ class ETL implements IETL {
         }
 
         aux = null;
-        MyHttpResponse response = await httpClient.get(
+        response = await httpClient.get(
           '${env[EnvVar.pathTibiaDataApiSelfHosted]}/highscores/$world/experience/none/$page',
         );
 
@@ -80,9 +81,13 @@ class ETL implements IETL {
         }
 
         retry = !response.success && i < 5;
-        loadNext = aux?.list.isNotEmpty == true && (aux?.list.last.level ?? 0) > 30;
+        loadNext = aux?.list.isNotEmpty == true && (aux?.list.last.level ?? 0) >= 30;
         // loadNext = false;
       } while (retry || loadNext);
+
+      if (!response.success) {
+        throw Exception('Failed to load highscores for world ${world.name} at page $page after ${i + 1} attempts');
+      }
     }
 
     currentExp.list.sort((HighscoresEntry a, HighscoresEntry b) => (b.value ?? 0).compareTo(a.value ?? 0));
@@ -478,6 +483,7 @@ class ETL implements IETL {
     int i = 0;
     bool retry = false;
     bool loadNext = false;
+    late MyHttpResponse response;
 
     do {
       await Future<void>.delayed(Duration(seconds: 1));
@@ -488,7 +494,7 @@ class ETL implements IETL {
       }
 
       aux = null;
-      MyHttpResponse response =
+      response =
           await httpClient.get('${env[EnvVar.pathTibiaDataApiSelfHosted]}/highscores/all/experience/none/$page');
 
       if (response.success) {
@@ -500,6 +506,10 @@ class ETL implements IETL {
       retry = !response.success && i < 5;
       loadNext = aux?.list.isNotEmpty == true && page <= 20;
     } while (retry || loadNext);
+
+    if (!response.success) {
+      throw Exception('Failed to load experience highscores at page $page after ${i + 1} attempts');
+    }
 
     for (HighscoresEntry e in record.list) {
       int position = record.list.indexOf(e) + 1;
@@ -520,6 +530,7 @@ class ETL implements IETL {
     int i = 0;
     bool retry = false;
     bool loadNext = false;
+    late MyHttpResponse response;
 
     do {
       await Future<void>.delayed(Duration(milliseconds: 500));
@@ -530,7 +541,7 @@ class ETL implements IETL {
       }
 
       aux = null;
-      MyHttpResponse response = await httpClient.get(
+      response = await httpClient.get(
         '${env[EnvVar.pathTibiaDataApiSelfHosted]}/highscores/all/$skill/none/$page',
       );
 
@@ -543,6 +554,10 @@ class ETL implements IETL {
       retry = !response.success && i < 5;
       loadNext = aux?.list.isNotEmpty == true && page <= 20;
     } while (retry || loadNext);
+
+    if (!response.success) {
+      throw Exception('Failed to load $skill highscores at page $page after ${i + 1} attempts');
+    }
 
     return record;
   }
