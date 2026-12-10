@@ -354,7 +354,7 @@ class ETL implements IETL {
       'data': online.toJson(),
       'timestamp': DT.germany.timeStamp(),
     };
-    return databaseClient.from('onlinetime').upsert(values).match(<String, Object>{'date': DT.tibia.now()});
+    return databaseClient.from('onlinetime').upsert(values).match(<String, Object>{'date': DT.tibia.today()});
   }
 
   Future<Online> _getOnlineTimeToday(Online onlineNow) async {
@@ -374,6 +374,18 @@ class ETL implements IETL {
           result.list.add(now);
         }
       }
+    }
+
+    // No one can have been online longer than the time since the last server
+    // save: the save kicks every player offline. The Tibia day starts at the
+    // save (00:00 Tibia time), so the minutes since midnight are the minutes
+    // since the save. Clamp the accumulated time so it can never exceed that
+    // maximum (pre-save minutes and duplicate polls must not leak in). This
+    // also heals already-inflated stored rows on the next poll.
+    final DateTime tibiaNow = DT.tibia.now();
+    final int minutesSinceServerSave = tibiaNow.hour * 60 + tibiaNow.minute;
+    for (final OnlineEntry e in result.list) {
+      if (e.time > minutesSinceServerSave) e.time = minutesSinceServerSave;
     }
 
     result.list.sort(_compareTo);
