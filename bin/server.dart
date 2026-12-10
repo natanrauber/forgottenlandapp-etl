@@ -40,6 +40,7 @@ final Router _router = Router()
   ..get('/expgain+last365days', ETL(_env, _databaseClient, _httpClient).expGainedLast365Days)
   ..get('/online', ETL(_env, _databaseClient, _httpClient).registerOnlinePlayers)
   ..get('/rookmaster', ETL(_env, _databaseClient, _httpClient).rookmaster)
+  ..get('/events', ETL(_env, _databaseClient, _httpClient).events)
   ..get('/skill/<name>/<value>', ETL(_env, _databaseClient, _httpClient).calcSkillPoints);
 
 void main(List<String> args) async {
