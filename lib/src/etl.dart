@@ -317,10 +317,14 @@ class ETL implements IETL {
 
     for (World world in worlds) {
       MyHttpResponse response;
-      int i = 1;
+      int attempts = 0;
 
       do {
+        if (attempts > 0) {
+          await Future<void>.delayed(Duration(seconds: attempts));
+        }
         response = await httpClient.get('${env[EnvVar.pathTibiaDataApi]}/world/$world');
+        attempts++;
         if (response.success) {
           Online aux = Online.fromJsonTibiaDataAPI(response.dataAsMap);
           aux.list.removeWhere((OnlineEntry e) => e.vocation != 'None' || (e.level ?? 0) < 10);
@@ -329,7 +333,11 @@ class ETL implements IETL {
           }
           online.list.addAll(aux.list);
         }
-      } while (!response.success && i != 5);
+      } while (!response.success && attempts < 5);
+
+      if (!response.success) {
+        throw Exception('Failed to fetch online players for world ${world.name} after $attempts attempts');
+      }
     }
 
     online.list.sort((OnlineEntry a, OnlineEntry b) => (b.level ?? 0).compareTo(a.level ?? 0));
@@ -347,6 +355,7 @@ class ETL implements IETL {
   }
 
   void _onlineAddMissingRank(Online record) {
+    if (record.list.isEmpty) return;
     if (record.list.first.rank != null) return;
     for (OnlineEntry e in record.list) {
       e.rank = record.list.indexOf(e) + 1;
@@ -359,7 +368,7 @@ class ETL implements IETL {
       'data': online.toJson(),
       'timestamp': DT.germany.timeStamp(),
     };
-    return databaseClient.from('onlinetime').upsert(values).match(<String, Object>{'date': DT.tibia.now()});
+    return databaseClient.from('onlinetime').upsert(values).match(<String, Object>{'date': DT.tibia.today()});
   }
 
   Future<Online> _getOnlineTimeToday(Online onlineNow) async {
@@ -379,6 +388,18 @@ class ETL implements IETL {
           result.list.add(now);
         }
       }
+    }
+
+    // No one can have been online longer than the time since the last server
+    // save: the save kicks every player offline. The Tibia day starts at the
+    // save (00:00 Tibia time), so the minutes since midnight are the minutes
+    // since the save. Clamp the accumulated time so it can never exceed that
+    // maximum (pre-save minutes and duplicate polls must not leak in). This
+    // also heals already-inflated stored rows on the next poll.
+    final DateTime tibiaNow = DT.tibia.now();
+    final int minutesSinceServerSave = tibiaNow.hour * 60 + tibiaNow.minute;
+    for (final OnlineEntry e in result.list) {
+      if (e.time > minutesSinceServerSave) e.time = minutesSinceServerSave;
     }
 
     result.list.sort(_compareTo);
