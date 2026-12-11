@@ -71,11 +71,17 @@ class ETL implements IETL {
 
     // Retry failed worlds sequentially. Parallel batches can overload the
     // self-hosted TibiaData instance and fail pages that succeed on their
-    // own; a world that still fails here aborts the snapshot as before.
+    // own. A world that still fails is skipped: one world missing from the
+    // snapshot is preferable to losing the whole snapshot (and every
+    // exp-gain endpoint with it).
     for (World world in failed) {
       print('Retrying world ${world.name} sequentially after parallel load failure');
-      List<HighscoresEntry> entries = await _loadWorldExp(world);
-      currentExp.list.addAll(entries);
+      try {
+        List<HighscoresEntry> entries = await _loadWorldExp(world);
+        currentExp.list.addAll(entries);
+      } catch (e) {
+        print('Skipping world ${world.name} after sequential retry failure: $e');
+      }
     }
 
     currentExp.list.sort((HighscoresEntry a, HighscoresEntry b) => (b.value ?? 0).compareTo(a.value ?? 0));
