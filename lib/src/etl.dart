@@ -14,6 +14,7 @@ abstract class IETL {
   Future<Response> expGainedLast7Days(Request request);
   Future<Response> expGainedLast30Days(Request request);
   Future<Response> expGainedLast365Days(Request request);
+  Future<Response> events(Request request);
   Future<Response> registerOnlinePlayers(Request request);
   Future<Response> rookmaster(Request request);
   Future<Response> calcSkillPoints(Request request);
@@ -215,6 +216,87 @@ class ETL implements IETL {
     } catch (e) {
       return ApiResponse.error(e);
     }
+  }
+
+  // Daily character events (level advancements, deaths, level regressions),
+  // derived by diffing yesterday's and today's exp-record snapshots. A level
+  // increase is an advancement, a level decrease a regression, and an exp drop
+  // at the same level a death (exp only ever drops on death). One event per
+  // character per day per type. No killer enrichment in this minimal version:
+  // killer/reason are stored NULL. Runs once a day, after /exprecord.
+  @override
+  Future<Response> events(Request request) async {
+    if (await _exists('character-events', <String, Object>{'date': DT.tibia.today()})) {
+      return ApiResponse.accepted();
+    }
+
+    try {
+      if (!await _exists('exp-record', <String, Object>{'date': DT.tibia.yesterday()}) ||
+          !await _exists('exp-record', <String, Object>{'date': DT.tibia.today()})) {
+        return ApiResponse.noContent();
+      }
+      Record yesterday = await _getWhere('exp-record', DT.tibia.yesterday());
+      Record today = await _getWhere('exp-record', DT.tibia.today());
+      List<Map<String, dynamic>> events = _getEvents(yesterday, today);
+      if (events.isEmpty) return ApiResponse.noContent();
+      for (final Map<String, dynamic> event in events) {
+        await databaseClient.from('character-events').insert(event);
+      }
+      return ApiResponse.success();
+    } catch (e) {
+      return ApiResponse.error(e);
+    }
+  }
+
+  List<Map<String, dynamic>> _getEvents(Record yesterday, Record today) {
+    List<Map<String, dynamic>> events = <Map<String, dynamic>>[];
+
+    for (final HighscoresEntry t in today.list) {
+      if (!_isValidEventEntry(t, yesterday)) continue;
+      HighscoresEntry y = yesterday.list.firstWhere((HighscoresEntry v) => v.name == t.name);
+
+      final int levelToday = t.level!;
+      final int levelYesterday = y.level!;
+      final int valueToday = t.value!;
+      final int valueYesterday = y.value!;
+
+      String? type;
+      if (levelToday > levelYesterday) {
+        type = 'advancement';
+      } else if (levelToday < levelYesterday) {
+        type = 'regression';
+      } else if (valueToday < valueYesterday) {
+        type = 'death';
+      }
+      if (type == null) continue;
+
+      events.add(<String, dynamic>{
+        'character': t.name,
+        'world': t.world?.name,
+        'type': type,
+        'level': levelToday,
+        'previous_level': levelYesterday,
+        'exp_before': valueYesterday,
+        'exp_after': valueToday,
+        'date': DT.tibia.today(),
+        'killer': null,
+        'reason': null,
+      });
+    }
+
+    return events;
+  }
+
+  bool _isValidEventEntry(HighscoresEntry t, Record record) {
+    if (t.name == null) return false;
+    if (t.world?.name == null) return false;
+    if (t.level is! int) return false;
+    if (t.value is! int) return false;
+    if (!record.list.any((HighscoresEntry y) => y.name == t.name)) return false;
+    HighscoresEntry y = record.list.firstWhere((HighscoresEntry v) => v.name == t.name);
+    if (y.level is! int) return false;
+    if (y.value is! int) return false;
+    return true;
   }
 
   Future<Record> _getExpGainRange(String startDate, String endDate) async {
