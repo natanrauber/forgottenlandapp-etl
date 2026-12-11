@@ -56,7 +56,7 @@ class ETL implements IETL {
     // sequentially (with a delay per page) takes longer than the platform's
     // ~270s request limit, so the request is killed before the snapshot is
     // saved and the exp-record/current-exp rows never update.
-    const int batchSize = 8;
+    const int batchSize = 6;
     for (int start = 0; start < worlds.length; start += batchSize) {
       int end = min(start + batchSize, worlds.length);
       List<List<HighscoresEntry>> batch = await Future.wait(<Future<List<HighscoresEntry>>>[
@@ -81,7 +81,7 @@ class ETL implements IETL {
     late MyHttpResponse response;
 
     do {
-      await Future<void>.delayed(Duration(milliseconds: 200));
+      await Future<void>.delayed(Duration(milliseconds: 300));
 
       if (retry) {
         i++;
