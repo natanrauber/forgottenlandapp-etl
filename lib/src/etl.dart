@@ -52,47 +52,63 @@ class ETL implements IETL {
     List<World> worlds = await _getWorlds();
     Record currentExp = Record(list: <HighscoresEntry>[]);
 
-    for (World world in worlds) {
-      Record? aux;
-      int page = 1;
-      int i = 0;
-      bool retry = false;
-      bool loadNext = false;
-      late MyHttpResponse response;
-
-      do {
-        await Future<void>.delayed(Duration(milliseconds: 500));
-
-        if (retry) {
-          i++;
-        } else {
-          i = 0;
-        }
-
-        aux = null;
-        response = await httpClient.get(
-          '${env[EnvVar.pathTibiaDataApiSelfHosted]}/highscores/$world/experience/none/$page',
-        );
-
-        if (response.success) {
-          aux = Record.fromJson(response.dataAsMap['highscores'] as Map<String, dynamic>);
-          aux.list.removeWhere((HighscoresEntry e) => (e.level ?? 0) < 30);
-          currentExp.list.addAll(aux.list);
-          page++;
-        }
-
-        retry = !response.success && i < 5;
-        loadNext = aux?.list.isNotEmpty == true && (aux?.list.last.level ?? 0) >= 30;
-        // loadNext = false;
-      } while (retry || loadNext);
-
-      if (!response.success) {
-        throw Exception('Failed to load highscores for world ${world.name} at page $page after ${i + 1} attempts');
+    // Worlds are loaded in parallel batches. Paginating every world
+    // sequentially (with a delay per page) takes longer than the platform's
+    // ~270s request limit, so the request is killed before the snapshot is
+    // saved and the exp-record/current-exp rows never update.
+    const int batchSize = 8;
+    for (int start = 0; start < worlds.length; start += batchSize) {
+      int end = min(start + batchSize, worlds.length);
+      List<List<HighscoresEntry>> batch = await Future.wait(<Future<List<HighscoresEntry>>>[
+        for (int i = start; i < end; i++) _loadWorldExp(worlds[i]),
+      ]);
+      for (List<HighscoresEntry> entries in batch) {
+        currentExp.list.addAll(entries);
       }
     }
 
     currentExp.list.sort((HighscoresEntry a, HighscoresEntry b) => (b.value ?? 0).compareTo(a.value ?? 0));
     return currentExp;
+  }
+
+  Future<List<HighscoresEntry>> _loadWorldExp(World world) async {
+    List<HighscoresEntry> entries = <HighscoresEntry>[];
+    Record? aux;
+    int page = 1;
+    int i = 0;
+    bool retry = false;
+    bool loadNext = false;
+    late MyHttpResponse response;
+
+    do {
+      await Future<void>.delayed(Duration(milliseconds: 200));
+
+      if (retry) {
+        i++;
+      } else {
+        i = 0;
+      }
+
+      aux = null;
+      response = await httpClient.get(
+        '${env[EnvVar.pathTibiaDataApiSelfHosted]}/highscores/$world/experience/none/$page',
+      );
+
+      if (response.success) {
+        aux = Record.fromJson(response.dataAsMap['highscores'] as Map<String, dynamic>);
+        aux.list.removeWhere((HighscoresEntry e) => (e.level ?? 0) < 30);
+        entries.addAll(aux.list);
+        page++;
+      }
+
+      retry = !response.success && i < 5;
+      loadNext = aux?.list.isNotEmpty == true && (aux?.list.last.level ?? 0) >= 30;
+    } while (retry || loadNext);
+
+    if (!response.success) {
+      throw Exception('Failed to load highscores for world ${world.name} at page $page after ${i + 1} attempts');
+    }
+    return entries;
   }
 
   Future<List<World>> _getWorlds() async {
