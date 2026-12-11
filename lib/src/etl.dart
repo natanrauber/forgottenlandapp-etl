@@ -44,6 +44,7 @@ class ETL implements IETL {
       await _saveCurrentExp(record, table, operation);
       return ApiResponse.success();
     } catch (e) {
+      print('ETL _getCurrentExp($table, $operation) failed: $e');
       return ApiResponse.error(e);
     }
   }
@@ -51,24 +52,44 @@ class ETL implements IETL {
   Future<Record> _loadCurrentExp() async {
     List<World> worlds = await _getWorlds();
     Record currentExp = Record(list: <HighscoresEntry>[]);
+    List<World> failed = <World>[];
 
     // Worlds are loaded in parallel batches. Paginating every world
     // sequentially (with a delay per page) takes longer than the platform's
     // ~270s request limit, so the request is killed before the snapshot is
     // saved and the exp-record/current-exp rows never update.
-    const int batchSize = 6;
+    const int batchSize = 4;
     for (int start = 0; start < worlds.length; start += batchSize) {
       int end = min(start + batchSize, worlds.length);
-      List<List<HighscoresEntry>> batch = await Future.wait(<Future<List<HighscoresEntry>>>[
-        for (int i = start; i < end; i++) _loadWorldExp(worlds[i]),
+      List<List<HighscoresEntry>?> batch = await Future.wait(<Future<List<HighscoresEntry>?>>[
+        for (int i = start; i < end; i++) _tryLoadWorldExp(worlds[i], failed),
       ]);
-      for (List<HighscoresEntry> entries in batch) {
-        currentExp.list.addAll(entries);
+      for (List<HighscoresEntry>? entries in batch) {
+        if (entries != null) currentExp.list.addAll(entries);
       }
+    }
+
+    // Retry failed worlds sequentially. Parallel batches can overload the
+    // self-hosted TibiaData instance and fail pages that succeed on their
+    // own; a world that still fails here aborts the snapshot as before.
+    for (World world in failed) {
+      print('Retrying world ${world.name} sequentially after parallel load failure');
+      List<HighscoresEntry> entries = await _loadWorldExp(world);
+      currentExp.list.addAll(entries);
     }
 
     currentExp.list.sort((HighscoresEntry a, HighscoresEntry b) => (b.value ?? 0).compareTo(a.value ?? 0));
     return currentExp;
+  }
+
+  Future<List<HighscoresEntry>?> _tryLoadWorldExp(World world, List<World> failed) async {
+    try {
+      return await _loadWorldExp(world);
+    } catch (e) {
+      print('Failed to load world ${world.name} in parallel batch: $e');
+      failed.add(world);
+      return null;
+    }
   }
 
   Future<List<HighscoresEntry>> _loadWorldExp(World world) async {
@@ -81,7 +102,7 @@ class ETL implements IETL {
     late MyHttpResponse response;
 
     do {
-      await Future<void>.delayed(Duration(milliseconds: 300));
+      await Future<void>.delayed(Duration(milliseconds: 400));
 
       if (retry) {
         i++;
