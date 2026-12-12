@@ -269,10 +269,6 @@ class ETL implements IETL {
   // killer/reason are stored NULL. Runs once a day, after /exprecord.
   @override
   Future<Response> events(Request request) async {
-    if (await _exists('character-events', <String, Object>{'date': DT.tibia.today()})) {
-      return ApiResponse.accepted();
-    }
-
     try {
       if (!await _exists('exp-record', <String, Object>{'date': DT.tibia.yesterday()}) ||
           !await _exists('exp-record', <String, Object>{'date': DT.tibia.today()})) {
@@ -281,14 +277,107 @@ class ETL implements IETL {
       Record yesterday = await _getWhere('exp-record', DT.tibia.yesterday());
       Record today = await _getWhere('exp-record', DT.tibia.today());
       List<Map<String, dynamic>> events = _getEvents(yesterday, today);
+      events.addAll(await _getBoundaryRegressions(yesterday, today));
       if (events.isEmpty) return ApiResponse.noContent();
-      for (final Map<String, dynamic> event in events) {
-        await databaseClient.from('character-events').insert(event);
-      }
+      // Single batch upsert on the (character, date, type) unique key
+      // instead of row-by-row inserts behind an "already ran" guard: a
+      // partial failure used to leave some of today's rows in the table,
+      // the guard then treated the day as done, and the rest of the day's
+      // events were lost (issue #12). Upserting makes reruns idempotent,
+      // so a failed run can simply be retried.
+      await databaseClient.from('character-events').upsert(events, onConflict: 'character,date,type');
       return ApiResponse.success();
     } catch (e) {
+      print('ETL events failed: $e');
       return ApiResponse.error(e);
     }
+  }
+
+  // Boundary regressions (issue #13): snapshots only contain level 30+
+  // characters, so a level-30 character who dies and drops to 29 is absent
+  // from today's snapshot and _getEvents never sees them. For each
+  // character present yesterday but absent today, check the character on
+  // TibiaData and emit a regression only if they are still on Rookgaard
+  // (residence Rookgaard, no vocation) at a lower level than yesterday.
+  // Disappearance alone proves nothing: leaving Rookgaard via the Oracle
+  // also removes a character from the snapshot. Failures are non-fatal:
+  // the character is logged and skipped, never losing the whole run.
+  Future<List<Map<String, dynamic>>> _getBoundaryRegressions(Record yesterday, Record today) async {
+    List<Map<String, dynamic>> events = <Map<String, dynamic>>[];
+    Set<String?> todayNames = today.list.map((HighscoresEntry e) => e.name).toSet();
+    List<HighscoresEntry> disappeared = yesterday.list
+        .where((HighscoresEntry y) =>
+            y.name != null && y.world?.name != null && y.level is int && y.value is int && !todayNames.contains(y.name))
+        .toList();
+
+    // A mass disappearance means today's snapshot is partial (e.g. a world
+    // was skipped while loading), not dozens of deaths. Checking every
+    // character would hammer TibiaData and still misattribute the cause,
+    // so skip the boundary check for that day.
+    const int maxBoundaryChecks = 50;
+    if (disappeared.length > maxBoundaryChecks) {
+      print('Skipping boundary regression check: ${disappeared.length} characters disappeared '
+          '(over $maxBoundaryChecks), today\'s snapshot is likely partial');
+      return events;
+    }
+
+    for (final HighscoresEntry y in disappeared) {
+      Map<String, dynamic>? data = await _getCharacterData(y.name!);
+      if (data == null) continue;
+
+      String vocation = (data['vocation'] as String? ?? '').toLowerCase();
+      String residence = (data['residence'] as String? ?? '').toLowerCase();
+      int? level = (data['level'] as num?)?.toInt();
+      bool stillOnRookgaard = residence == 'rookgaard' && (vocation.isEmpty || vocation == 'none');
+      if (!stillOnRookgaard || level == null || level >= y.level!) continue;
+
+      events.add(<String, dynamic>{
+        'character': y.name,
+        'world': y.world?.name,
+        'type': 'regression',
+        'level': level,
+        'previous_level': y.level,
+        'exp_before': y.value,
+        // The character endpoint does not expose current exp and the
+        // column is NOT NULL, so store the minimum exp for the new level
+        // (a floor; the real value is between this and exp_before). The
+        // client shows the level change for regressions, not exp.
+        'exp_after': _minExpForLevel(level),
+        'date': DT.tibia.today(),
+        'killer': null,
+        'reason': null,
+      });
+    }
+    return events;
+  }
+
+  // Total experience required to reach [level] in Tibia:
+  // 50/3 * (level^3 - 6*level^2 + 17*level - 12).
+  int _minExpForLevel(int level) => (50 * (level * level * level - 6 * level * level + 17 * level - 12)) ~/ 3;
+
+  // Character lookup on the self-hosted TibiaData instance, with the same
+  // bounded retry pattern as the other ETL loads. Returns the inner
+  // character map, or null (logged) when it cannot be fetched/parsed.
+  Future<Map<String, dynamic>?> _getCharacterData(String name) async {
+    for (int attempt = 0; attempt < 3; attempt++) {
+      if (attempt > 0) await Future<void>.delayed(Duration(seconds: attempt));
+      try {
+        MyHttpResponse response = await httpClient.get(
+          '${env[EnvVar.pathTibiaDataApiSelfHosted]}/character/${name.replaceAll(' ', '%20')}',
+        );
+        if (!response.success) continue;
+        dynamic character = response.dataAsMap['character'];
+        if (character is Map<String, dynamic> && character['character'] is Map<String, dynamic>) {
+          return character['character'] as Map<String, dynamic>;
+        }
+        print('Skipping boundary check for $name: unexpected character response shape');
+        return null;
+      } catch (e) {
+        print('Boundary check attempt ${attempt + 1} failed for $name: $e');
+      }
+    }
+    print('Skipping boundary check for $name after 3 attempts');
+    return null;
   }
 
   List<Map<String, dynamic>> _getEvents(Record yesterday, Record today) {
@@ -640,8 +729,7 @@ class ETL implements IETL {
       }
 
       aux = null;
-      response =
-          await httpClient.get('${env[EnvVar.pathTibiaDataApiSelfHosted]}/highscores/all/experience/none/$page');
+      response = await httpClient.get('${env[EnvVar.pathTibiaDataApiSelfHosted]}/highscores/all/experience/none/$page');
 
       if (response.success) {
         aux = Record.fromJsonExpanded(response.dataAsMap['highscores'] as Map<String, dynamic>);
