@@ -30,6 +30,11 @@ class ETL implements IETL {
   final IDatabaseClient databaseClient;
   final IHttpClient httpClient;
 
+  // Wall-clock 5-minute bucket of the last online-time credit, carried from
+  // _getOnlineTimeToday to _saveOnlineTimeToday so it can be persisted in
+  // the stored row. See _getOnlineTimeToday.
+  int? _onlineCreditBucket;
+
   @override
   Future<Response> expRecord(Request request) async {
     if (await _exists('exp-record', <String, Object>{'date': DT.tibia.today()})) return ApiResponse.accepted();
@@ -1069,9 +1074,11 @@ class ETL implements IETL {
   }
 
   Future<dynamic> _saveOnlineTimeToday(Online online) async {
+    Map<String, dynamic> data = online.toJson();
+    if (_onlineCreditBucket != null) data['last_credit_bucket'] = _onlineCreditBucket;
     Map<String, dynamic> values = <String, dynamic>{
       'date': DT.tibia.today(),
-      'data': online.toJson(),
+      'data': data,
       'timestamp': DT.germany.timeStamp(),
     };
     return databaseClient.from('onlinetime').upsert(values).match(<String, Object>{'date': DT.tibia.today()});
@@ -1079,18 +1086,38 @@ class ETL implements IETL {
 
   Future<Online> _getOnlineTimeToday(Online onlineNow) async {
     onlineNow.list.removeWhere((OnlineEntry e) => (e.level ?? 0) < 10);
+    // A character must be credited once per poll even if it somehow appears
+    // in more than one world's online list.
+    Set<String> seen = <String>{};
+    onlineNow.list.removeWhere((OnlineEntry e) => !seen.add(e.name));
     List<dynamic> response = await databaseClient.from('onlinetime').select().eq('date', DT.tibia.today());
     Online result;
+
+    // Credit 5 minutes at most once per wall-clock 5-minute bucket. The
+    // online job is scheduled every 5 minutes, but duplicate scheduler
+    // instances / manual triggers poll more often, and crediting a flat
+    // 5 minutes per poll inflated online times roughly in proportion to
+    // the extra polls (observed +25 minutes credited in 11 real minutes).
+    // The bucket of the last credit is persisted in the stored row; a
+    // repeat poll inside the same bucket credits nothing. Concurrent
+    // duplicate polls read the same stored row, so the last write wins
+    // with a single credit either way.
+    final DateTime tibiaBucketNow = DT.tibia.now();
+    final int bucket = tibiaBucketNow.hour * 12 + tibiaBucketNow.minute ~/ 5;
+    _onlineCreditBucket = bucket;
 
     if (response.isEmpty) {
       result = Online(list: onlineNow.list);
     } else {
-      result = Online.fromJson(response.first['data']);
+      Map<String, dynamic> stored = response.first['data'] as Map<String, dynamic>;
+      final int credit = stored['last_credit_bucket'] == bucket ? 0 : 5;
+      result = Online.fromJson(stored);
       for (OnlineEntry now in onlineNow.list) {
         if (result.list.any((OnlineEntry e) => e.name == now.name)) {
-          result.list.firstWhere((OnlineEntry e) => e.name == now.name).time += 5;
+          result.list.firstWhere((OnlineEntry e) => e.name == now.name).time += credit;
           result.list.firstWhere((OnlineEntry e) => e.name == now.name).level = now.level;
         } else {
+          if (credit == 0) now.time = 0;
           result.list.add(now);
         }
       }
