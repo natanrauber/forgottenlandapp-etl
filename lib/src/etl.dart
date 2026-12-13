@@ -263,12 +263,12 @@ class ETL implements IETL {
     }
   }
 
-  // Character events (level advancements, deaths, level regressions),
-  // derived by diffing exp snapshots. A level increase is an advancement,
-  // a level decrease a regression, and an exp drop at the same level a
-  // death (exp only ever drops on death). A level decrease can only come
-  // from dying, so every regression also registers a matching death event
-  // (see _withRegressionDeaths). One event per character per day per type.
+  // Character events (level advancements and deaths), derived by diffing
+  // exp snapshots. A level increase is an advancement; a level decrease
+  // or an exp drop at the same level is a death (exp/level only ever drop
+  // on death, and the death row carries the killer/reason details, so no
+  // separate level-down row is emitted). One event per character per day
+  // per type.
   // Death rows are enriched with killer/reason from the character page
   // (see _enrichDeaths). Runs hourly at :55, after currentexp/exprecord
   // at :50, and does two diffs:
@@ -310,8 +310,7 @@ class ETL implements IETL {
       if (hasYesterday && todayBaseline != null) {
         Record yesterday = await _getWhere('exp-record', yesterdayDate);
         List<Map<String, dynamic>> events = _getEvents(yesterday, todayBaseline, yesterdayDate);
-        events.addAll(await _getBoundaryRegressions(yesterday, todayBaseline, yesterdayDate));
-        events = _withRegressionDeaths(events);
+        events.addAll(await _getBoundaryDeaths(yesterday, todayBaseline, yesterdayDate));
         finalCount = events.length;
         print('ETL events final: $finalCount event(s) for $yesterdayDate');
         // Single batch upsert on the (character, date, type) unique key
@@ -346,6 +345,13 @@ class ETL implements IETL {
         // baseline: nothing to diff current-exp against yet.
         print('ETL events intraday skipped: no exp-record baseline for $todayDate yet');
       }
+
+      // Rows dated the current Tibia day are provisional, so any legacy
+      // level-down rows for today (emitted before deaths became the only
+      // level-down event) are safe to delete outright -- including when
+      // the intraday diff above was skipped and reconciliation never ran.
+      // Older dates are final/history and are left untouched here.
+      await _deleteProvisionalRegressions(todayDate);
 
       // Enrich after both diffs, so provisional deaths get killer/reason
       // the same hour they appear. A provisional death's killer can be
@@ -391,8 +397,7 @@ class ETL implements IETL {
         return (events: 0, deleted: 0, ran: false);
       }
       List<Map<String, dynamic>> events = _getEvents(baseline, current, todayDate);
-      events.addAll(await _getBoundaryRegressions(baseline, current, todayDate));
-      events = _withRegressionDeaths(events);
+      events.addAll(await _getBoundaryDeaths(baseline, current, todayDate));
       print('ETL events provisional: ${events.length} event(s) for $todayDate '
           '(current-exp timestamp "${response['timestamp']}")');
       if (events.isNotEmpty) {
@@ -403,6 +408,21 @@ class ETL implements IETL {
     } catch (e) {
       print('ETL events intraday failed: $e');
       return (events: 0, deleted: 0, ran: false);
+    }
+  }
+
+  // Deletes legacy provisional level-down rows for the current Tibia
+  // [date]. Non-fatal: a failure is logged and the next hourly run (or
+  // intraday reconciliation) retries the cleanup.
+  Future<void> _deleteProvisionalRegressions(String date) async {
+    try {
+      List<dynamic> rows =
+          await databaseClient.from('character-events').select().eq('date', date).eq('type', 'regression');
+      if (rows.isEmpty) return;
+      await databaseClient.from('character-events').delete().eq('date', date).eq('type', 'regression');
+      print('ETL events: deleted ${rows.length} provisional regression row(s) for $date');
+    } catch (e) {
+      print('ETL events: provisional regression cleanup for $date failed: $e');
     }
   }
 
@@ -446,7 +466,7 @@ class ETL implements IETL {
   // Characters present in [before] but absent from [after]. Cumulative
   // over the diff window (a whole Tibia day for the final diff, since the
   // baseline for intraday), so the threshold matches the boundary
-  // regression check: over 50 disappearances means a world was skipped
+  // boundary-death check: over 50 disappearances means a world was skipped
   // while loading the newer snapshot, not dozens of deaths/departures. A
   // total count drop over 10% is partial by the same reasoning.
   int _disappearedCount(Record before, Record after) {
@@ -502,12 +522,13 @@ class ETL implements IETL {
   // can be triggered repeatedly (e.g. /events/backfill/10) without
   // duplicating rows. Manual trigger only: no cron calls this.
   //
-  // Limitation: the boundary-regression check verifies disappeared
+  // Limitation: the boundary-death check verifies disappeared
   // characters against their CURRENT TibiaData state, which is only
   // meaningful for the latest diff (yesterday's movement). Past dates skip
   // that check (a character
   // who disappeared on a past date cannot be verified retroactively), so
-  // backfilled past dates contain no level-30 boundary regressions.
+  // backfilled past dates contain no level-30 boundary deaths. Backfill
+  // upserts only; it does not delete pre-existing rows for those dates.
   @override
   Future<Response> eventsBackfill(Request request) async {
     int? days = int.tryParse(request.params['days'] ?? '');
@@ -525,7 +546,7 @@ class ETL implements IETL {
       // under the platform's ~270s request limit.
       for (int i = days; i >= 1; i--) {
         String date = today.subtract(Duration(days: i)).toIso8601String().substring(0, 10);
-        summary.add(await _backfillEventsForDate(date, includeBoundaryRegressions: i == 1));
+        summary.add(await _backfillEventsForDate(date, includeBoundaryDeaths: i == 1));
       }
       print('ETL events backfill finished: $summary');
       return ApiResponse.success(data: summary);
@@ -537,7 +558,7 @@ class ETL implements IETL {
 
   // [date] is the movement date: diff snapshot(date) against
   // snapshot(date + 1) and date the resulting events [date].
-  Future<Map<String, dynamic>> _backfillEventsForDate(String date, {required bool includeBoundaryRegressions}) async {
+  Future<Map<String, dynamic>> _backfillEventsForDate(String date, {required bool includeBoundaryDeaths}) async {
     String nextDate = DateTime.parse(date).add(const Duration(days: 1)).toIso8601String().substring(0, 10);
     try {
       bool hasPrevious = await _exists('exp-record', <String, Object>{'date': date});
@@ -554,10 +575,9 @@ class ETL implements IETL {
       Record previous = await _getWhere('exp-record', date);
       Record current = await _getWhere('exp-record', nextDate);
       List<Map<String, dynamic>> events = _getEvents(previous, current, date);
-      if (includeBoundaryRegressions) {
-        events.addAll(await _getBoundaryRegressions(previous, current, date));
+      if (includeBoundaryDeaths) {
+        events.addAll(await _getBoundaryDeaths(previous, current, date));
       }
-      events = _withRegressionDeaths(events);
       if (events.isNotEmpty) {
         await databaseClient.from('character-events').upsert(events, onConflict: 'character,date,type');
       }
@@ -649,7 +669,7 @@ class ETL implements IETL {
   // Picks the death matching a placeholder row, or null. Eligibility:
   // character currently Rookgaard + no vocation; death Tibia date equals
   // the placeholder date; level at death >= 30 (29 allowed for the
-  // 30->29 boundary regression pair, where the row level is 29 and
+  // 30->29 boundary death pair, where the row level is 29 and
   // previous_level >= 30). Latest same-day death wins.
   Map<String, dynamic>? _matchDeath(dynamic row, Map<String, dynamic> full) {
     dynamic inner = full['character'];
@@ -776,16 +796,16 @@ class ETL implements IETL {
     return null;
   }
 
-  // Boundary regressions (issue #13): snapshots only contain level 30+
+  // Boundary deaths (issue #13): snapshots only contain level 30+
   // characters, so a level-30 character who dies and drops to 29 is absent
   // from today's snapshot and _getEvents never sees them. For each
   // character present yesterday but absent today, check the character on
-  // TibiaData and emit a regression only if they are still on Rookgaard
+  // TibiaData and emit a death only if they are still on Rookgaard
   // (residence Rookgaard, no vocation) at a lower level than yesterday.
   // Disappearance alone proves nothing: leaving Rookgaard via the Oracle
   // also removes a character from the snapshot. Failures are non-fatal:
   // the character is logged and skipped, never losing the whole run.
-  Future<List<Map<String, dynamic>>> _getBoundaryRegressions(Record yesterday, Record today, String date) async {
+  Future<List<Map<String, dynamic>>> _getBoundaryDeaths(Record yesterday, Record today, String date) async {
     List<Map<String, dynamic>> events = <Map<String, dynamic>>[];
     Set<String?> todayNames = today.list.map((HighscoresEntry e) => e.name).toSet();
     List<HighscoresEntry> disappeared = yesterday.list
@@ -799,7 +819,7 @@ class ETL implements IETL {
     // so skip the boundary check for that day.
     const int maxBoundaryChecks = 50;
     if (disappeared.length > maxBoundaryChecks) {
-      print('Skipping boundary regression check: ${disappeared.length} characters disappeared '
+      print('Skipping boundary death check: ${disappeared.length} characters disappeared '
           '(over $maxBoundaryChecks), today\'s snapshot is likely partial');
       return events;
     }
@@ -817,14 +837,13 @@ class ETL implements IETL {
       events.add(<String, dynamic>{
         'character': y.name,
         'world': y.world?.name,
-        'type': 'regression',
+        'type': 'death',
         'level': level,
         'previous_level': y.level,
         'exp_before': y.value,
         // The character endpoint does not expose current exp and the
         // column is NOT NULL, so store the minimum exp for the new level
-        // (a floor; the real value is between this and exp_before). The
-        // client shows the level change for regressions, not exp.
+        // (a floor; the real value is between this and exp_before).
         'exp_after': _minExpForLevel(level),
         'date': date,
       });
@@ -861,21 +880,6 @@ class ETL implements IETL {
     return null;
   }
 
-  // A level decrease ("level down") can only happen by dying, so every
-  // regression also registers a death for the same character/world/date,
-  // with the same level/previous_level/exp_before/exp_after and NULL
-  // killer/reason. Regression and death are different types, so both rows
-  // coexist under the (character, date, type) unique key and the batch
-  // upsert stays idempotent. Applied to both the daily /events run and
-  // /events/backfill/<days>, including level-30 boundary regressions.
-  List<Map<String, dynamic>> _withRegressionDeaths(List<Map<String, dynamic>> events) {
-    List<Map<String, dynamic>> deaths = <Map<String, dynamic>>[
-      for (final Map<String, dynamic> event in events)
-        if (event['type'] == 'regression') <String, dynamic>{...event, 'type': 'death'},
-    ];
-    return <Map<String, dynamic>>[...events, ...deaths];
-  }
-
   List<Map<String, dynamic>> _getEvents(Record yesterday, Record today, String date) {
     List<Map<String, dynamic>> events = <Map<String, dynamic>>[];
 
@@ -891,9 +895,7 @@ class ETL implements IETL {
       String? type;
       if (levelToday > levelYesterday) {
         type = 'advancement';
-      } else if (levelToday < levelYesterday) {
-        type = 'regression';
-      } else if (valueToday < valueYesterday) {
+      } else if (levelToday < levelYesterday || valueToday < valueYesterday) {
         type = 'death';
       }
       if (type == null) continue;
