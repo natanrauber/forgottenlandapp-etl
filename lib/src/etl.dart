@@ -412,7 +412,13 @@ class ETL implements IETL {
   }
 
   Future<Map<String, dynamic>> _enrichDeaths() async {
-    Map<String, dynamic> summary = <String, dynamic>{'placeholders': 0, 'filled': 0, 'noCandidate': 0, 'failed': 0};
+    Map<String, dynamic> summary = <String, dynamic>{
+      'placeholders': 0,
+      'filled': 0,
+      'noCandidate': 0,
+      'failed': 0,
+      'details': <String>[],
+    };
     try {
       String cutoff = DateTime.parse(DT.tibia.today()).subtract(const Duration(days: 7)).toIso8601String().substring(0, 10);
       List<dynamic> rows = await databaseClient.from('character-events').select().eq('type', 'death');
@@ -436,6 +442,7 @@ class ETL implements IETL {
           Map<String, dynamic>? match = _matchDeath(row, full);
           if (match == null) {
             summary['noCandidate'] = (summary['noCandidate'] as int) + 1;
+            (summary['details'] as List<String>).add('$name ${row['date']}: ${_noMatchReason(row, full)}');
             continue;
           }
           await databaseClient
@@ -507,6 +514,27 @@ class ETL implements IETL {
       'killer': killers.isEmpty ? 'unknown' : killers.join(', '),
       'reason': reason,
     };
+  }
+
+  // Why a placeholder found no candidate, for the enrich summary/log:
+  // distinguishes eligibility rejection from missing/aged-out deaths
+  // and from date mismatches.
+  String _noMatchReason(dynamic row, Map<String, dynamic> full) {
+    dynamic inner = full['character'];
+    if (inner is! Map<String, dynamic>) return 'unexpected character shape';
+    String vocation = (inner['vocation'] as String? ?? '').toLowerCase();
+    String residence = (inner['residence'] as String? ?? '').toLowerCase();
+    if (residence != 'rookgaard' || (vocation.isNotEmpty && vocation != 'none')) {
+      return 'not eligible now (residence=$residence, vocation=$vocation)';
+    }
+    dynamic deaths = full['deaths'];
+    if (deaths is! List || deaths.isEmpty) return 'no deaths in lookup';
+    List<String> dates = <String>[
+      for (final dynamic death in deaths)
+        if (death is Map && death['time'] != null)
+          '${_tibiaDate(DateTime.parse(death['time'].toString()).toUtc())} lv${death['level']}',
+    ];
+    return 'deaths on other dates/levels: ${dates.join(', ')}';
   }
 
   List<String> _names(dynamic list) {
