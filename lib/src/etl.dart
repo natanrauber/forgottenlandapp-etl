@@ -350,7 +350,8 @@ class ETL implements IETL {
       // level-down rows for today (emitted before deaths became the only
       // level-down event) are safe to delete outright -- including when
       // the intraday diff above was skipped and reconciliation never ran.
-      // Older dates are final/history and are left untouched here.
+      // Older dates are final/history and are left untouched here; they
+  // are removed only by a manual SQL delete, if ever.
       await _deleteProvisionalRegressions(todayDate);
 
       // Enrich after both diffs, so provisional deaths get killer/reason
