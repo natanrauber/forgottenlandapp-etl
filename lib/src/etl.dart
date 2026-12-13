@@ -1089,7 +1089,7 @@ class ETL implements IETL {
     // A character must be credited once per poll even if it somehow appears
     // in more than one world's online list.
     Set<String> seen = <String>{};
-    onlineNow.list.removeWhere((OnlineEntry e) => !seen.add(e.name));
+    onlineNow.list.removeWhere((OnlineEntry e) => !seen.add(e.name ?? ''));
     List<dynamic> response = await databaseClient.from('onlinetime').select().eq('date', DT.tibia.today());
     Online result;
 
