@@ -16,6 +16,7 @@ abstract class IETL {
   Future<Response> expGainedLast365Days(Request request);
   Future<Response> events(Request request);
   Future<Response> eventsBackfill(Request request);
+  Future<Response> eventsMigrateDatesMinusOne(Request request);
   Future<Response> registerOnlinePlayers(Request request);
   Future<Response> rookmaster(Request request);
   Future<Response> calcSkillPoints(Request request);
@@ -270,6 +271,11 @@ class ETL implements IETL {
   // matching death event (see _withRegressionDeaths). One event per
   // character per day per type. No killer enrichment in this minimal version:
   // killer/reason are stored NULL. Runs once a day, after /exprecord.
+  //
+  // The movement between yesterday's and today's snapshots happened during
+  // YESTERDAY (the Tibia day between the two server saves), so events are
+  // dated yesterday -- the movement day -- matching how exp-gain attributes
+  // the same diff. Dating them today registered every event one day late.
   @override
   Future<Response> events(Request request) async {
     try {
@@ -279,10 +285,10 @@ class ETL implements IETL {
       }
       Record yesterday = await _getWhere('exp-record', DT.tibia.yesterday());
       Record today = await _getWhere('exp-record', DT.tibia.today());
-      List<Map<String, dynamic>> events = _getEvents(yesterday, today, DT.tibia.today());
-      events.addAll(await _getBoundaryRegressions(yesterday, today, DT.tibia.today()));
+      List<Map<String, dynamic>> events = _getEvents(yesterday, today, DT.tibia.yesterday());
+      events.addAll(await _getBoundaryRegressions(yesterday, today, DT.tibia.yesterday()));
       events = _withRegressionDeaths(events);
-      print('ETL events: ${events.length} event(s) for ${DT.tibia.today()}');
+      print('ETL events: ${events.length} event(s) for ${DT.tibia.yesterday()}');
       if (events.isEmpty) return ApiResponse.noContent();
       // Single batch upsert on the (character, date, type) unique key
       // instead of row-by-row inserts behind an "already ran" guard: a
@@ -298,10 +304,12 @@ class ETL implements IETL {
     }
   }
 
-  // Manual events backfill: recomputes events for the last <days> Tibia
-  // dates (ending today) from the stored exp-record snapshots, diffing
-  // snapshot(date - 1) against snapshot(date) for each date with the same
-  // computation as /events. Dates whose snapshots are missing are skipped
+  // Manual events backfill: recomputes events for the last <days> movement
+  // dates (ending yesterday, the last complete Tibia day) from the stored
+  // exp-record snapshots, diffing snapshot(date) against snapshot(date + 1)
+  // for each movement date with the same computation as /events, so rows
+  // are dated the day the movement happened. Dates whose snapshots are
+  // missing are skipped
   // and reported, never failing the whole run. Upserting on the
   // (character, date, type) unique key makes reruns idempotent, so this
   // can be triggered repeatedly (e.g. /events/backfill/10) without
@@ -309,7 +317,8 @@ class ETL implements IETL {
   //
   // Limitation: the boundary-regression check verifies disappeared
   // characters against their CURRENT TibiaData state, which is only
-  // meaningful for today's diff. Past dates skip that check (a character
+  // meaningful for the latest diff (yesterday's movement). Past dates skip
+  // that check (a character
   // who disappeared on a past date cannot be verified retroactively), so
   // backfilled past dates contain no level-30 boundary regressions.
   @override
@@ -327,9 +336,9 @@ class ETL implements IETL {
       // Oldest first, so the summary reads chronologically. Each date is
       // two snapshot reads plus one upsert, so even 30 days stays well
       // under the platform's ~270s request limit.
-      for (int i = days - 1; i >= 0; i--) {
+      for (int i = days; i >= 1; i--) {
         String date = today.subtract(Duration(days: i)).toIso8601String().substring(0, 10);
-        summary.add(await _backfillEventsForDate(date, includeBoundaryRegressions: i == 0));
+        summary.add(await _backfillEventsForDate(date, includeBoundaryRegressions: i == 1));
       }
       print('ETL events backfill finished: $summary');
       return ApiResponse.success(data: summary);
@@ -339,22 +348,62 @@ class ETL implements IETL {
     }
   }
 
-  Future<Map<String, dynamic>> _backfillEventsForDate(String date, {required bool includeBoundaryRegressions}) async {
-    String previousDate = DateTime.parse(date).subtract(const Duration(days: 1)).toIso8601String().substring(0, 10);
+  // ONE-TIME migration (2026-12-13): events were dated the snapshot day
+  // instead of the movement day, registering every event one day late.
+  // Shifts the 226 existing rows (2026-12-03..2026-12-12) back one day to
+  // 2026-12-02..2026-12-11. Guarded so it can only run once: it refuses
+  // unless the table holds exactly those 226 rows in that range and nothing
+  // outside it, so a second call (or a call after new daily rows land)
+  // changes nothing. Updates run oldest date first: each date's target
+  // (date - 1) was just vacated by the previous step, so the
+  // (character, date, type) unique key never collides. Remove this endpoint
+  // after the migration has run.
+  @override
+  Future<Response> eventsMigrateDatesMinusOne(Request request) async {
     try {
-      bool hasPrevious = await _exists('exp-record', <String, Object>{'date': previousDate});
-      bool hasCurrent = await _exists('exp-record', <String, Object>{'date': date});
+      List<dynamic> all = await databaseClient.from('character-events').select();
+      List<dynamic> inRange = all.where((dynamic row) {
+        String date = row['date'].toString();
+        return date.compareTo('2026-12-03') >= 0 && date.compareTo('2026-12-12') <= 0;
+      }).toList();
+      if (all.length != 226 || inRange.length != 226) {
+        print('ETL events date migration skipped: expected exactly 226 rows in 2026-12-03..2026-12-12, '
+            'found ${all.length} total / ${inRange.length} in range (already migrated?)');
+        return ApiResponse.noContent();
+      }
+      for (int day = 3; day <= 12; day++) {
+        String from = '2026-12-${day.toString().padLeft(2, '0')}';
+        String to = '2026-12-${(day - 1).toString().padLeft(2, '0')}';
+        await databaseClient.from('character-events').update(<String, Object>{'date': to}).eq('date', from);
+        print('ETL events date migration: $from -> $to');
+      }
+      List<dynamic> after = await databaseClient.from('character-events').select();
+      print('ETL events date migration done: ${after.length} row(s)');
+      return ApiResponse.success(data: <String, dynamic>{'migrated': after.length});
+    } catch (e) {
+      print('ETL events date migration failed: $e');
+      return ApiResponse.error(e);
+    }
+  }
+
+  // [date] is the movement date: diff snapshot(date) against
+  // snapshot(date + 1) and date the resulting events [date].
+  Future<Map<String, dynamic>> _backfillEventsForDate(String date, {required bool includeBoundaryRegressions}) async {
+    String nextDate = DateTime.parse(date).add(const Duration(days: 1)).toIso8601String().substring(0, 10);
+    try {
+      bool hasPrevious = await _exists('exp-record', <String, Object>{'date': date});
+      bool hasCurrent = await _exists('exp-record', <String, Object>{'date': nextDate});
       if (!hasPrevious || !hasCurrent) {
         String missing = <String>[
-          if (!hasPrevious) previousDate,
-          if (!hasCurrent) date,
+          if (!hasPrevious) date,
+          if (!hasCurrent) nextDate,
         ].join(', ');
         print('ETL events backfill $date skipped: missing exp-record snapshot(s) for $missing');
         return <String, dynamic>{'date': date, 'events': 0, 'skipped': 'missing exp-record snapshot for $missing'};
       }
 
-      Record previous = await _getWhere('exp-record', previousDate);
-      Record current = await _getWhere('exp-record', date);
+      Record previous = await _getWhere('exp-record', date);
+      Record current = await _getWhere('exp-record', nextDate);
       List<Map<String, dynamic>> events = _getEvents(previous, current, date);
       if (includeBoundaryRegressions) {
         events.addAll(await _getBoundaryRegressions(previous, current, date));
