@@ -140,17 +140,35 @@ class ETL implements IETL {
     return entries;
   }
 
+  // Throws on any upstream failure instead of returning an empty list:
+  // an empty list made _loadCurrentExp/_getOnlineNow produce an empty
+  // snapshot, so /exprecord, /currentexp and /online replied 200
+  // 'No Content' with nothing in the log, indistinguishable from a
+  // legitimately empty result. Throwing lets the callers' catch blocks
+  // log the failure and reply 500. A successful response always lists
+  // the regular worlds, so an empty/malformed list is a failure too,
+  // never a real "no worlds" state.
   Future<List<World>> _getWorlds() async {
     final MyHttpResponse response = await httpClient.get('${env[EnvVar.pathTibiaDataApi]}/worlds');
 
-    if (response.dataAsMap['worlds'] is! Map) return <World>[];
-    if (response.dataAsMap['worlds']['regular_worlds'] is! List) return <World>[];
+    if (!response.success) {
+      throw Exception(
+        'Failed to load worlds from TibiaData: '
+        'status ${response.statusCode} ${response.statusMessage}',
+      );
+    }
+    if (response.dataAsMap['worlds'] is! Map || response.dataAsMap['worlds']['regular_worlds'] is! List) {
+      throw Exception('Failed to load worlds from TibiaData: malformed response, no regular_worlds list');
+    }
 
     List<dynamic> data = response.dataAsMap['worlds']['regular_worlds'];
     List<World> worlds = <World>[];
 
     for (dynamic e in data) {
       if (e is Map<String, dynamic>) worlds.add(World.fromJson(e));
+    }
+    if (worlds.isEmpty) {
+      throw Exception('Failed to load worlds from TibiaData: regular_worlds is empty');
     }
     return worlds;
   }
