@@ -17,7 +17,6 @@ abstract class IETL {
   Future<Response> events(Request request);
   Future<Response> eventsBackfill(Request request);
   Future<Response> eventsEnrichDeaths(Request request);
-  Future<Response> eventsMigrateDatesMinusOne(Request request);
   Future<Response> registerOnlinePlayers(Request request);
   Future<Response> rookmaster(Request request);
   Future<Response> calcSkillPoints(Request request);
@@ -349,44 +348,6 @@ class ETL implements IETL {
       return ApiResponse.success(data: summary);
     } catch (e) {
       print('ETL events backfill failed: $e');
-      return ApiResponse.error(e);
-    }
-  }
-
-  // ONE-TIME migration (2026-12-13): events were dated the snapshot day
-  // instead of the movement day, registering every event one day late.
-  // Shifts the 226 existing rows (2026-12-03..2026-12-12) back one day to
-  // 2026-12-02..2026-12-11. Guarded so it can only run once: it refuses
-  // unless the table holds exactly those 226 rows in that range and nothing
-  // outside it, so a second call (or a call after new daily rows land)
-  // changes nothing. Updates run oldest date first: each date's target
-  // (date - 1) was just vacated by the previous step, so the
-  // (character, date, type) unique key never collides. Remove this endpoint
-  // after the migration has run.
-  @override
-  Future<Response> eventsMigrateDatesMinusOne(Request request) async {
-    try {
-      List<dynamic> all = await databaseClient.from('character-events').select();
-      List<dynamic> inRange = all.where((dynamic row) {
-        String date = row['date'].toString();
-        return date.compareTo('2026-12-03') >= 0 && date.compareTo('2026-12-12') <= 0;
-      }).toList();
-      if (all.length != 226 || inRange.length != 226) {
-        print('ETL events date migration skipped: expected exactly 226 rows in 2026-12-03..2026-12-12, '
-            'found ${all.length} total / ${inRange.length} in range (already migrated?)');
-        return ApiResponse.noContent();
-      }
-      for (int day = 3; day <= 12; day++) {
-        String from = '2026-12-${day.toString().padLeft(2, '0')}';
-        String to = '2026-12-${(day - 1).toString().padLeft(2, '0')}';
-        await databaseClient.from('character-events').update(<String, Object>{'date': to}).eq('date', from);
-        print('ETL events date migration: $from -> $to');
-      }
-      List<dynamic> after = await databaseClient.from('character-events').select();
-      print('ETL events date migration done: ${after.length} row(s)');
-      return ApiResponse.success(data: <String, dynamic>{'migrated': after.length});
-    } catch (e) {
-      print('ETL events date migration failed: $e');
       return ApiResponse.error(e);
     }
   }

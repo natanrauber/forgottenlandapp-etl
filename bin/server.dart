@@ -43,7 +43,6 @@ final Router _router = Router()
   ..get('/events', ETL(_env, _databaseClient, _httpClient).events)
   ..get('/events/backfill/<days>', ETL(_env, _databaseClient, _httpClient).eventsBackfill)
   ..get('/events/enrich-deaths', ETL(_env, _databaseClient, _httpClient).eventsEnrichDeaths)
-  ..get('/events/migrate-dates-minus-one', ETL(_env, _databaseClient, _httpClient).eventsMigrateDatesMinusOne)
   ..get('/skill/<name>/<value>', ETL(_env, _databaseClient, _httpClient).calcSkillPoints);
 
 void main(List<String> args) async {
