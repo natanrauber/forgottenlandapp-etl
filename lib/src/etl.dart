@@ -263,12 +263,13 @@ class ETL implements IETL {
     }
   }
 
-  // Character events (level advancements and deaths), derived by diffing
-  // exp snapshots. A level increase is an advancement; a level decrease
-  // or an exp drop at the same level is a death (exp/level only ever drop
-  // on death, and the death row carries the killer/reason details, so no
-  // separate level-down row is emitted). One event per character per day
-  // per type.
+  // Character events (level advancements, level downs and deaths),
+  // derived by diffing exp snapshots. A level increase is an advancement.
+  // A level decrease emits a pair: a regression row (previous_level ->
+  // level, exp_before -> exp_after, so exp lost = exp_before - exp_after)
+  // immediately followed in the feed by a death row carrying the
+  // killer/reason details. An exp drop at the same level is a death only
+  // (no level was lost). One event per character per day per type.
   // Death rows are enriched with killer/reason from the character page
   // (see _enrichDeaths). Runs hourly at :55, after currentexp/exprecord
   // at :50, and does two diffs:
@@ -346,14 +347,6 @@ class ETL implements IETL {
         print('ETL events intraday skipped: no exp-record baseline for $todayDate yet');
       }
 
-      // Rows dated the current Tibia day are provisional, so any legacy
-      // level-down rows for today (emitted before deaths became the only
-      // level-down event) are safe to delete outright -- including when
-      // the intraday diff above was skipped and reconciliation never ran.
-      // Older dates are final/history and are left untouched here; they
-  // are removed only by a manual SQL delete, if ever.
-      await _deleteProvisionalRegressions(todayDate);
-
       // Enrich after both diffs, so provisional deaths get killer/reason
       // the same hour they appear. A provisional death's killer can be
       // from an earlier death the same day if the character died, recovered
@@ -409,21 +402,6 @@ class ETL implements IETL {
     } catch (e) {
       print('ETL events intraday failed: $e');
       return (events: 0, deleted: 0, ran: false);
-    }
-  }
-
-  // Deletes legacy provisional level-down rows for the current Tibia
-  // [date]. Non-fatal: a failure is logged and the next hourly run (or
-  // intraday reconciliation) retries the cleanup.
-  Future<void> _deleteProvisionalRegressions(String date) async {
-    try {
-      List<dynamic> rows =
-          await databaseClient.from('character-events').select().eq('date', date).eq('type', 'regression');
-      if (rows.isEmpty) return;
-      await databaseClient.from('character-events').delete().eq('date', date).eq('type', 'regression');
-      print('ETL events: deleted ${rows.length} provisional regression row(s) for $date');
-    } catch (e) {
-      print('ETL events: provisional regression cleanup for $date failed: $e');
     }
   }
 
@@ -528,7 +506,7 @@ class ETL implements IETL {
   // meaningful for the latest diff (yesterday's movement). Past dates skip
   // that check (a character
   // who disappeared on a past date cannot be verified retroactively), so
-  // backfilled past dates contain no level-30 boundary deaths. Backfill
+  // backfilled past dates contain no level-30 boundary regression+death pairs. Backfill
   // upserts only; it does not delete pre-existing rows for those dates.
   @override
   Future<Response> eventsBackfill(Request request) async {
@@ -797,11 +775,11 @@ class ETL implements IETL {
     return null;
   }
 
-  // Boundary deaths (issue #13): snapshots only contain level 30+
+  // Boundary level downs (issue #13): snapshots only contain level 30+
   // characters, so a level-30 character who dies and drops to 29 is absent
   // from today's snapshot and _getEvents never sees them. For each
   // character present yesterday but absent today, check the character on
-  // TibiaData and emit a death only if they are still on Rookgaard
+  // TibiaData and emit a regression+death pair only if they are still on Rookgaard
   // (residence Rookgaard, no vocation) at a lower level than yesterday.
   // Disappearance alone proves nothing: leaving Rookgaard via the Oracle
   // also removes a character from the snapshot. Failures are non-fatal:
@@ -835,19 +813,24 @@ class ETL implements IETL {
       bool stillOnRookgaard = residence == 'rookgaard' && (vocation.isEmpty || vocation == 'none');
       if (!stillOnRookgaard || level == null || level >= y.level!) continue;
 
-      events.add(<String, dynamic>{
-        'character': y.name,
-        'world': y.world?.name,
-        'type': 'death',
-        'level': level,
-        'previous_level': y.level,
-        'exp_before': y.value,
-        // The character endpoint does not expose current exp and the
-        // column is NOT NULL, so store the minimum exp for the new level
-        // (a floor; the real value is between this and exp_before).
-        'exp_after': _minExpForLevel(level),
-        'date': date,
-      });
+      // Regression first, then its death: both rows share date and
+      // exp_after, and the API orders regression before death on that
+      // tie, so the death renders below the level-down entry.
+      for (final String type in <String>['regression', 'death']) {
+        events.add(<String, dynamic>{
+          'character': y.name,
+          'world': y.world?.name,
+          'type': type,
+          'level': level,
+          'previous_level': y.level,
+          'exp_before': y.value,
+          // The character endpoint does not expose current exp and the
+          // column is NOT NULL, so store the minimum exp for the new level
+          // (a floor; the real value is between this and exp_before).
+          'exp_after': _minExpForLevel(level),
+          'date': date,
+        });
+      }
     }
     return events;
   }
@@ -893,24 +876,36 @@ class ETL implements IETL {
       final int valueToday = t.value!;
       final int valueYesterday = y.value!;
 
-      String? type;
+      // Level down emits the regression+death pair (regression first;
+      // both share date/exp_after and the API tie-breaks regression
+      // before death). Same-level exp drop is a death only. Intraday
+      // flicker needs no special case: if the movement reverses, neither
+      // row is in the recomputed set and _reconcileEvents deletes both
+      // provisional orphans for today; historical dates are never
+      // reconciled except yesterday's final diff.
+      List<String> types;
       if (levelToday > levelYesterday) {
-        type = 'advancement';
-      } else if (levelToday < levelYesterday || valueToday < valueYesterday) {
-        type = 'death';
+        types = <String>['advancement'];
+      } else if (levelToday < levelYesterday) {
+        types = <String>['regression', 'death'];
+      } else if (valueToday < valueYesterday) {
+        types = <String>['death'];
+      } else {
+        continue;
       }
-      if (type == null) continue;
 
-      events.add(<String, dynamic>{
-        'character': t.name,
-        'world': t.world?.name,
-        'type': type,
-        'level': levelToday,
-        'previous_level': levelYesterday,
-        'exp_before': valueYesterday,
-        'exp_after': valueToday,
-        'date': date,
-      });
+      for (final String type in types) {
+        events.add(<String, dynamic>{
+          'character': t.name,
+          'world': t.world?.name,
+          'type': type,
+          'level': levelToday,
+          'previous_level': levelYesterday,
+          'exp_before': valueYesterday,
+          'exp_after': valueToday,
+          'date': date,
+        });
+      }
     }
 
     return events;
