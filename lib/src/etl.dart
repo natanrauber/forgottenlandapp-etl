@@ -388,8 +388,8 @@ class ETL implements IETL {
 
   // Death-reason enrichment (single-row version, no schema change):
   // death rows start as placeholders with NULL killer/reason. For each
-  // placeholder younger than 7 days, look the character up on the
-  // self-hosted TibiaData instance and fill killer/reason from the
+  // placeholder younger than 7 days, look the character up on
+  // TibiaData and fill killer/reason from the
   // character page deaths list. Candidates are only deaths whose Tibia
   // date equals the placeholder date (eligibility guard: deaths from
   // earlier days may predate Rookgaard/no-vocation/level-30 eligibility
@@ -563,15 +563,20 @@ class ETL implements IETL {
     return lastDay.subtract(Duration(days: lastDay.weekday % 7));
   }
 
-  // Full character payload (inner character + deaths list) from the
-  // self-hosted TibiaData instance, same bounded retry as
-  // _getCharacterData. Null (logged) when it cannot be fetched/parsed.
+  // Full character payload (inner character + deaths list). The
+  // self-hosted TibiaData instance returns no deaths list (verified
+  // live 2026-12-13: every placeholder came back "no deaths in
+  // lookup"), so enrichment reads the public TibiaData API -- the same
+  // source the API character endpoint uses -- with the self-hosted
+  // instance as fallback. Bounded retry; null (logged) when it cannot
+  // be fetched/parsed.
   Future<Map<String, dynamic>?> _getCharacterFullData(String name) async {
+    List<String?> bases = <String?>[env[EnvVar.pathTibiaDataApi], env[EnvVar.pathTibiaDataApiSelfHosted]];
     for (int attempt = 0; attempt < 3; attempt++) {
       if (attempt > 0) await Future<void>.delayed(Duration(seconds: attempt));
       try {
         MyHttpResponse response = await httpClient.get(
-          '${env[EnvVar.pathTibiaDataApiSelfHosted]}/character/${name.replaceAll(' ', '%20')}',
+          '${bases[attempt == 2 ? 1 : 0]}/character/${name.replaceAll(' ', '%20')}',
         );
         if (!response.success) continue;
         dynamic character = response.dataAsMap['character'];
