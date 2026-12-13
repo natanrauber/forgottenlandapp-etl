@@ -15,6 +15,7 @@ abstract class IETL {
   Future<Response> expGainedLast30Days(Request request);
   Future<Response> expGainedLast365Days(Request request);
   Future<Response> events(Request request);
+  Future<Response> eventsBackfill(Request request);
   Future<Response> registerOnlinePlayers(Request request);
   Future<Response> rookmaster(Request request);
   Future<Response> calcSkillPoints(Request request);
@@ -276,8 +277,8 @@ class ETL implements IETL {
       }
       Record yesterday = await _getWhere('exp-record', DT.tibia.yesterday());
       Record today = await _getWhere('exp-record', DT.tibia.today());
-      List<Map<String, dynamic>> events = _getEvents(yesterday, today);
-      events.addAll(await _getBoundaryRegressions(yesterday, today));
+      List<Map<String, dynamic>> events = _getEvents(yesterday, today, DT.tibia.today());
+      events.addAll(await _getBoundaryRegressions(yesterday, today, DT.tibia.today()));
       if (events.isEmpty) return ApiResponse.noContent();
       // Single batch upsert on the (character, date, type) unique key
       // instead of row-by-row inserts behind an "already ran" guard: a
@@ -293,6 +294,78 @@ class ETL implements IETL {
     }
   }
 
+  // Manual events backfill: recomputes events for the last <days> Tibia
+  // dates (ending today) from the stored exp-record snapshots, diffing
+  // snapshot(date - 1) against snapshot(date) for each date with the same
+  // computation as /events. Dates whose snapshots are missing are skipped
+  // and reported, never failing the whole run. Upserting on the
+  // (character, date, type) unique key makes reruns idempotent, so this
+  // can be triggered repeatedly (e.g. /events/backfill/10) without
+  // duplicating rows. Manual trigger only: no cron calls this.
+  //
+  // Limitation: the boundary-regression check verifies disappeared
+  // characters against their CURRENT TibiaData state, which is only
+  // meaningful for today's diff. Past dates skip that check (a character
+  // who disappeared on a past date cannot be verified retroactively), so
+  // backfilled past dates contain no level-30 boundary regressions.
+  @override
+  Future<Response> eventsBackfill(Request request) async {
+    int? days = int.tryParse(request.params['days'] ?? '');
+    if (days == null || days < 1 || days > 30) {
+      print('ETL events backfill rejected: invalid days "${request.params['days']}" (expected integer 1..30)');
+      return ApiResponse.notAcceptable();
+    }
+
+    try {
+      print('ETL events backfill started: last $days day(s)');
+      List<Map<String, dynamic>> summary = <Map<String, dynamic>>[];
+      DateTime today = DateTime.parse(DT.tibia.today());
+      // Oldest first, so the summary reads chronologically. Each date is
+      // two snapshot reads plus one upsert, so even 30 days stays well
+      // under the platform's ~270s request limit.
+      for (int i = days - 1; i >= 0; i--) {
+        String date = today.subtract(Duration(days: i)).toIso8601String().substring(0, 10);
+        summary.add(await _backfillEventsForDate(date, includeBoundaryRegressions: i == 0));
+      }
+      print('ETL events backfill finished: $summary');
+      return ApiResponse.success(data: summary);
+    } catch (e) {
+      print('ETL events backfill failed: $e');
+      return ApiResponse.error(e);
+    }
+  }
+
+  Future<Map<String, dynamic>> _backfillEventsForDate(String date, {required bool includeBoundaryRegressions}) async {
+    String previousDate = DateTime.parse(date).subtract(const Duration(days: 1)).toIso8601String().substring(0, 10);
+    try {
+      bool hasPrevious = await _exists('exp-record', <String, Object>{'date': previousDate});
+      bool hasCurrent = await _exists('exp-record', <String, Object>{'date': date});
+      if (!hasPrevious || !hasCurrent) {
+        String missing = <String>[
+          if (!hasPrevious) previousDate,
+          if (!hasCurrent) date,
+        ].join(', ');
+        print('ETL events backfill $date skipped: missing exp-record snapshot(s) for $missing');
+        return <String, dynamic>{'date': date, 'events': 0, 'skipped': 'missing exp-record snapshot for $missing'};
+      }
+
+      Record previous = await _getWhere('exp-record', previousDate);
+      Record current = await _getWhere('exp-record', date);
+      List<Map<String, dynamic>> events = _getEvents(previous, current, date);
+      if (includeBoundaryRegressions) {
+        events.addAll(await _getBoundaryRegressions(previous, current, date));
+      }
+      if (events.isNotEmpty) {
+        await databaseClient.from('character-events').upsert(events, onConflict: 'character,date,type');
+      }
+      print('ETL events backfill $date: ${events.length} event(s) upserted');
+      return <String, dynamic>{'date': date, 'events': events.length};
+    } catch (e) {
+      print('ETL events backfill $date failed: $e');
+      return <String, dynamic>{'date': date, 'events': 0, 'skipped': 'failed, see server log'};
+    }
+  }
+
   // Boundary regressions (issue #13): snapshots only contain level 30+
   // characters, so a level-30 character who dies and drops to 29 is absent
   // from today's snapshot and _getEvents never sees them. For each
@@ -302,7 +375,7 @@ class ETL implements IETL {
   // Disappearance alone proves nothing: leaving Rookgaard via the Oracle
   // also removes a character from the snapshot. Failures are non-fatal:
   // the character is logged and skipped, never losing the whole run.
-  Future<List<Map<String, dynamic>>> _getBoundaryRegressions(Record yesterday, Record today) async {
+  Future<List<Map<String, dynamic>>> _getBoundaryRegressions(Record yesterday, Record today, String date) async {
     List<Map<String, dynamic>> events = <Map<String, dynamic>>[];
     Set<String?> todayNames = today.list.map((HighscoresEntry e) => e.name).toSet();
     List<HighscoresEntry> disappeared = yesterday.list
@@ -343,7 +416,7 @@ class ETL implements IETL {
         // (a floor; the real value is between this and exp_before). The
         // client shows the level change for regressions, not exp.
         'exp_after': _minExpForLevel(level),
-        'date': DT.tibia.today(),
+        'date': date,
         'killer': null,
         'reason': null,
       });
@@ -380,7 +453,7 @@ class ETL implements IETL {
     return null;
   }
 
-  List<Map<String, dynamic>> _getEvents(Record yesterday, Record today) {
+  List<Map<String, dynamic>> _getEvents(Record yesterday, Record today, String date) {
     List<Map<String, dynamic>> events = <Map<String, dynamic>>[];
 
     for (final HighscoresEntry t in today.list) {
@@ -410,7 +483,7 @@ class ETL implements IETL {
         'previous_level': levelYesterday,
         'exp_before': valueYesterday,
         'exp_after': valueToday,
-        'date': DT.tibia.today(),
+        'date': date,
         'killer': null,
         'reason': null,
       });
