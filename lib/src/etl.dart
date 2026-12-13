@@ -282,6 +282,7 @@ class ETL implements IETL {
       List<Map<String, dynamic>> events = _getEvents(yesterday, today, DT.tibia.today());
       events.addAll(await _getBoundaryRegressions(yesterday, today, DT.tibia.today()));
       events = _withRegressionDeaths(events);
+      print('ETL events: ${events.length} event(s) for ${DT.tibia.today()}');
       if (events.isEmpty) return ApiResponse.noContent();
       // Single batch upsert on the (character, date, type) unique key
       // instead of row-by-row inserts behind an "already ran" guard: a
