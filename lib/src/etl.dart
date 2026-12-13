@@ -16,6 +16,8 @@ abstract class IETL {
   Future<Response> expGainedLast365Days(Request request);
   Future<Response> events(Request request);
   Future<Response> eventsBackfill(Request request);
+  Future<Response> eventsEnrichDeaths(Request request);
+  Future<Response> eventsMigrateDatesMinusOne(Request request);
   Future<Response> registerOnlinePlayers(Request request);
   Future<Response> rookmaster(Request request);
   Future<Response> calcSkillPoints(Request request);
@@ -268,8 +270,8 @@ class ETL implements IETL {
   // at the same level a death (exp only ever drops on death). A level
   // decrease can only come from dying, so every regression also registers a
   // matching death event (see _withRegressionDeaths). One event per
-  // character per day per type. No killer enrichment in this minimal version:
-  // killer/reason are stored NULL. Runs once a day, after /exprecord.
+  // character per day per type. Death rows are enriched with killer/reason
+  // from the character page (see _enrichDeaths). Runs after /exprecord.
   //
   // The movement between yesterday's and today's snapshots happened during
   // YESTERDAY (the Tibia day between the two server saves), so events are
@@ -288,7 +290,10 @@ class ETL implements IETL {
       events.addAll(await _getBoundaryRegressions(yesterday, today, DT.tibia.yesterday()));
       events = _withRegressionDeaths(events);
       print('ETL events: ${events.length} event(s) for ${DT.tibia.yesterday()}');
-      if (events.isEmpty) return ApiResponse.noContent();
+      if (events.isEmpty) {
+        await _enrichDeaths();
+        return ApiResponse.noContent();
+      }
       // Single batch upsert on the (character, date, type) unique key
       // instead of row-by-row inserts behind an "already ran" guard: a
       // partial failure used to leave some of today's rows in the table,
@@ -296,6 +301,7 @@ class ETL implements IETL {
       // events were lost (issue #12). Upserting makes reruns idempotent,
       // so a failed run can simply be retried.
       await databaseClient.from('character-events').upsert(events, onConflict: 'character,date,type');
+      await _enrichDeaths();
       return ApiResponse.success();
     } catch (e) {
       print('ETL events failed: $e');
@@ -347,6 +353,44 @@ class ETL implements IETL {
     }
   }
 
+  // ONE-TIME migration (2026-12-13): events were dated the snapshot day
+  // instead of the movement day, registering every event one day late.
+  // Shifts the 226 existing rows (2026-12-03..2026-12-12) back one day to
+  // 2026-12-02..2026-12-11. Guarded so it can only run once: it refuses
+  // unless the table holds exactly those 226 rows in that range and nothing
+  // outside it, so a second call (or a call after new daily rows land)
+  // changes nothing. Updates run oldest date first: each date's target
+  // (date - 1) was just vacated by the previous step, so the
+  // (character, date, type) unique key never collides. Remove this endpoint
+  // after the migration has run.
+  @override
+  Future<Response> eventsMigrateDatesMinusOne(Request request) async {
+    try {
+      List<dynamic> all = await databaseClient.from('character-events').select();
+      List<dynamic> inRange = all.where((dynamic row) {
+        String date = row['date'].toString();
+        return date.compareTo('2026-12-03') >= 0 && date.compareTo('2026-12-12') <= 0;
+      }).toList();
+      if (all.length != 226 || inRange.length != 226) {
+        print('ETL events date migration skipped: expected exactly 226 rows in 2026-12-03..2026-12-12, '
+            'found ${all.length} total / ${inRange.length} in range (already migrated?)');
+        return ApiResponse.noContent();
+      }
+      for (int day = 3; day <= 12; day++) {
+        String from = '2026-12-${day.toString().padLeft(2, '0')}';
+        String to = '2026-12-${(day - 1).toString().padLeft(2, '0')}';
+        await databaseClient.from('character-events').update(<String, Object>{'date': to}).eq('date', from);
+        print('ETL events date migration: $from -> $to');
+      }
+      List<dynamic> after = await databaseClient.from('character-events').select();
+      print('ETL events date migration done: ${after.length} row(s)');
+      return ApiResponse.success(data: <String, dynamic>{'migrated': after.length});
+    } catch (e) {
+      print('ETL events date migration failed: $e');
+      return ApiResponse.error(e);
+    }
+  }
+
   // [date] is the movement date: diff snapshot(date) against
   // snapshot(date + 1) and date the resulting events [date].
   Future<Map<String, dynamic>> _backfillEventsForDate(String date, {required bool includeBoundaryRegressions}) async {
@@ -379,6 +423,180 @@ class ETL implements IETL {
       print('ETL events backfill $date failed: $e');
       return <String, dynamic>{'date': date, 'events': 0, 'skipped': 'failed, see server log'};
     }
+  }
+
+  // Death-reason enrichment (single-row version, no schema change):
+  // death rows start as placeholders with NULL killer/reason. For each
+  // placeholder younger than 7 days, look the character up on the
+  // self-hosted TibiaData instance and fill killer/reason from the
+  // character page deaths list. Candidates are only deaths whose Tibia
+  // date equals the placeholder date (eligibility guard: deaths from
+  // earlier days may predate Rookgaard/no-vocation/level-30 eligibility
+  // and never create or fill rows). Multiple same-day deaths collapse
+  // into the single row for now (latest death wins, count logged);
+  // registering each death as its own row needs the death_time schema
+  // change. Reason is stored verbatim; assists are appended only when
+  // the verbatim reason does not already mention them. Per-character
+  // failures are logged and skipped, never failing the job; rows with
+  // no candidate stay NULL and are retried while younger than 7 days.
+  @override
+  Future<Response> eventsEnrichDeaths(Request request) async {
+    try {
+      Map<String, dynamic> summary = await _enrichDeaths();
+      return ApiResponse.success(data: summary);
+    } catch (e) {
+      print('ETL events enrich-deaths failed: $e');
+      return ApiResponse.error(e);
+    }
+  }
+
+  Future<Map<String, dynamic>> _enrichDeaths() async {
+    Map<String, dynamic> summary = <String, dynamic>{'placeholders': 0, 'filled': 0, 'noCandidate': 0, 'failed': 0};
+    try {
+      String cutoff = DateTime.parse(DT.tibia.today()).subtract(const Duration(days: 7)).toIso8601String().substring(0, 10);
+      List<dynamic> rows = await databaseClient.from('character-events').select().eq('type', 'death');
+      List<dynamic> placeholders = rows
+          .where((dynamic row) => row['killer'] == null && row['date'].toString().compareTo(cutoff) >= 0)
+          .toList();
+      summary['placeholders'] = placeholders.length;
+      if (placeholders.isEmpty) return summary;
+
+      // One character fetch per character, however many placeholder rows.
+      Map<String, Map<String, dynamic>?> cache = <String, Map<String, dynamic>?>{};
+      for (final dynamic row in placeholders) {
+        try {
+          String name = row['character'].toString();
+          if (!cache.containsKey(name)) cache[name] = await _getCharacterFullData(name);
+          Map<String, dynamic>? full = cache[name];
+          if (full == null) {
+            summary['failed'] = (summary['failed'] as int) + 1;
+            continue;
+          }
+          Map<String, dynamic>? match = _matchDeath(row, full);
+          if (match == null) {
+            summary['noCandidate'] = (summary['noCandidate'] as int) + 1;
+            continue;
+          }
+          await databaseClient
+              .from('character-events')
+              .update(<String, Object>{'killer': match['killer'] as String, 'reason': match['reason'] as String})
+              .eq('id', row['id'] as Object);
+          summary['filled'] = (summary['filled'] as int) + 1;
+          print('ETL enrich-deaths: $name ${row['date']} killer=${match['killer']}');
+        } catch (e) {
+          summary['failed'] = (summary['failed'] as int) + 1;
+          print('ETL enrich-deaths failed for ${row['character']} ${row['date']}: $e');
+        }
+      }
+      print('ETL enrich-deaths: $summary');
+    } catch (e) {
+      print('ETL enrich-deaths failed: $e');
+    }
+    return summary;
+  }
+
+  // Picks the death matching a placeholder row, or null. Eligibility:
+  // character currently Rookgaard + no vocation; death Tibia date equals
+  // the placeholder date; level at death >= 30 (29 allowed for the
+  // 30->29 boundary regression pair, where the row level is 29 and
+  // previous_level >= 30). Latest same-day death wins.
+  Map<String, dynamic>? _matchDeath(dynamic row, Map<String, dynamic> full) {
+    dynamic inner = full['character'];
+    if (inner is! Map<String, dynamic>) return null;
+    String vocation = (inner['vocation'] as String? ?? '').toLowerCase();
+    String residence = (inner['residence'] as String? ?? '').toLowerCase();
+    if (residence != 'rookgaard' || (vocation.isNotEmpty && vocation != 'none')) return null;
+
+    dynamic deaths = full['deaths'];
+    if (deaths is! List) return null;
+    String date = row['date'].toString();
+    int rowLevel = (row['level'] as num?)?.toInt() ?? 0;
+    int previousLevel = (row['previous_level'] as num?)?.toInt() ?? 0;
+
+    List<Map<String, dynamic>> candidates = <Map<String, dynamic>>[];
+    for (final dynamic death in deaths) {
+      if (death is! Map<String, dynamic>) continue;
+      DateTime? time = DateTime.tryParse(death['time']?.toString() ?? '');
+      if (time == null || _tibiaDate(time.toUtc()) != date) continue;
+      int level = (death['level'] as num?)?.toInt() ?? 0;
+      bool levelOk = level >= 30 || (level == 29 && rowLevel == 29 && previousLevel >= 30);
+      if (!levelOk) continue;
+      candidates.add(death);
+    }
+    if (candidates.isEmpty) return null;
+    candidates.sort((Map<String, dynamic> a, Map<String, dynamic> b) =>
+        (a['time']?.toString() ?? '').compareTo(b['time']?.toString() ?? ''));
+    if (candidates.length > 1) {
+      print('ETL enrich-deaths: ${row['character']} $date has ${candidates.length} same-day deaths, '
+          'single-row version keeps the latest (expansion needs death_time schema)');
+    }
+    Map<String, dynamic> death = candidates.last;
+
+    List<String> killers = _names(death['killers']);
+    List<String> assists = _names(death['assists']);
+    String reason = death['reason']?.toString() ?? '';
+    if (reason.isEmpty && killers.isNotEmpty) reason = 'Died at Level ${death['level']} by ${killers.join(', ')}.';
+    // Assists shown too, without duplicating what the verbatim reason
+    // already says.
+    List<String> missingAssists = assists.where((String a) => !reason.contains(a)).toList();
+    if (missingAssists.isNotEmpty) {
+      reason = '$reason Assisted by ${missingAssists.join(', ')}.';
+    }
+    return <String, dynamic>{
+      'killer': killers.isEmpty ? 'unknown' : killers.join(', '),
+      'reason': reason,
+    };
+  }
+
+  List<String> _names(dynamic list) {
+    if (list is! List) return <String>[];
+    return <String>[
+      for (final dynamic entry in list)
+        if (entry is Map && entry['name'] != null) entry['name'].toString(),
+    ];
+  }
+
+  // Tibia date of a UTC instant: Tibia time is Germany (Europe/Berlin)
+  // minus 10 hours, so UTC-9 in winter (CET) and UTC-8 in summer (CEST).
+  // Berlin DST: last Sunday of March 01:00 UTC to last Sunday of
+  // October 01:00 UTC.
+  String _tibiaDate(DateTime utc) {
+    int year = utc.year;
+    DateTime dstStart = _lastSundayUtc(year, 3).add(const Duration(hours: 1));
+    DateTime dstEnd = _lastSundayUtc(year, 10).add(const Duration(hours: 1));
+    bool summer = utc.isAfter(dstStart) && utc.isBefore(dstEnd);
+    DateTime tibia = utc.add(Duration(hours: summer ? -8 : -9));
+    return tibia.toIso8601String().substring(0, 10);
+  }
+
+  DateTime _lastSundayUtc(int year, int month) {
+    DateTime lastDay = DateTime.utc(year, month + 1, 0);
+    return lastDay.subtract(Duration(days: lastDay.weekday % 7));
+  }
+
+  // Full character payload (inner character + deaths list) from the
+  // self-hosted TibiaData instance, same bounded retry as
+  // _getCharacterData. Null (logged) when it cannot be fetched/parsed.
+  Future<Map<String, dynamic>?> _getCharacterFullData(String name) async {
+    for (int attempt = 0; attempt < 3; attempt++) {
+      if (attempt > 0) await Future<void>.delayed(Duration(seconds: attempt));
+      try {
+        MyHttpResponse response = await httpClient.get(
+          '${env[EnvVar.pathTibiaDataApiSelfHosted]}/character/${name.replaceAll(' ', '%20')}',
+        );
+        if (!response.success) continue;
+        dynamic character = response.dataAsMap['character'];
+        if (character is Map<String, dynamic> && character['character'] is Map<String, dynamic>) {
+          return character;
+        }
+        print('Skipping enrich-deaths for $name: unexpected character response shape');
+        return null;
+      } catch (e) {
+        print('Enrich-deaths attempt ${attempt + 1} failed for $name: $e');
+      }
+    }
+    print('Skipping enrich-deaths for $name after 3 attempts');
+    return null;
   }
 
   // Boundary regressions (issue #13): snapshots only contain level 30+
@@ -432,8 +650,6 @@ class ETL implements IETL {
         // client shows the level change for regressions, not exp.
         'exp_after': _minExpForLevel(level),
         'date': date,
-        'killer': null,
-        'reason': null,
       });
     }
     return events;
@@ -514,8 +730,6 @@ class ETL implements IETL {
         'exp_before': valueYesterday,
         'exp_after': valueToday,
         'date': date,
-        'killer': null,
-        'reason': null,
       });
     }
 
