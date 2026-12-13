@@ -265,7 +265,9 @@ class ETL implements IETL {
   // Daily character events (level advancements, deaths, level regressions),
   // derived by diffing yesterday's and today's exp-record snapshots. A level
   // increase is an advancement, a level decrease a regression, and an exp drop
-  // at the same level a death (exp only ever drops on death). One event per
+  // at the same level a death (exp only ever drops on death). A level
+  // decrease can only come from dying, so every regression also registers a
+  // matching death event (see _withRegressionDeaths). One event per
   // character per day per type. No killer enrichment in this minimal version:
   // killer/reason are stored NULL. Runs once a day, after /exprecord.
   @override
@@ -279,6 +281,7 @@ class ETL implements IETL {
       Record today = await _getWhere('exp-record', DT.tibia.today());
       List<Map<String, dynamic>> events = _getEvents(yesterday, today, DT.tibia.today());
       events.addAll(await _getBoundaryRegressions(yesterday, today, DT.tibia.today()));
+      events = _withRegressionDeaths(events);
       if (events.isEmpty) return ApiResponse.noContent();
       // Single batch upsert on the (character, date, type) unique key
       // instead of row-by-row inserts behind an "already ran" guard: a
@@ -355,6 +358,7 @@ class ETL implements IETL {
       if (includeBoundaryRegressions) {
         events.addAll(await _getBoundaryRegressions(previous, current, date));
       }
+      events = _withRegressionDeaths(events);
       if (events.isNotEmpty) {
         await databaseClient.from('character-events').upsert(events, onConflict: 'character,date,type');
       }
@@ -451,6 +455,21 @@ class ETL implements IETL {
     }
     print('Skipping boundary check for $name after 3 attempts');
     return null;
+  }
+
+  // A level decrease ("level down") can only happen by dying, so every
+  // regression also registers a death for the same character/world/date,
+  // with the same level/previous_level/exp_before/exp_after and NULL
+  // killer/reason. Regression and death are different types, so both rows
+  // coexist under the (character, date, type) unique key and the batch
+  // upsert stays idempotent. Applied to both the daily /events run and
+  // /events/backfill/<days>, including level-30 boundary regressions.
+  List<Map<String, dynamic>> _withRegressionDeaths(List<Map<String, dynamic>> events) {
+    List<Map<String, dynamic>> deaths = <Map<String, dynamic>>[
+      for (final Map<String, dynamic> event in events)
+        if (event['type'] == 'regression') <String, dynamic>{...event, 'type': 'death'},
+    ];
+    return <Map<String, dynamic>>[...events, ...deaths];
   }
 
   List<Map<String, dynamic>> _getEvents(Record yesterday, Record today, String date) {
