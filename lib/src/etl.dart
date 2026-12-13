@@ -1099,7 +1099,7 @@ class ETL implements IETL {
     // 5 minutes per poll inflated online times roughly in proportion to
     // the extra polls (observed +25 minutes credited in 11 real minutes).
     // The bucket of the last credit is persisted in the stored row; a
-    // repeat poll inside the same bucket credits nothing. Concurrent
+    // repeat poll inside the same bucket credits nothing. (redeploy) Concurrent
     // duplicate polls read the same stored row, so the last write wins
     // with a single credit either way.
     final DateTime tibiaBucketNow = DT.tibia.now();
