@@ -263,49 +263,232 @@ class ETL implements IETL {
     }
   }
 
-  // Daily character events (level advancements, deaths, level regressions),
-  // derived by diffing yesterday's and today's exp-record snapshots. A level
-  // increase is an advancement, a level decrease a regression, and an exp drop
-  // at the same level a death (exp only ever drops on death). A level
-  // decrease can only come from dying, so every regression also registers a
-  // matching death event (see _withRegressionDeaths). One event per
-  // character per day per type. Death rows are enriched with killer/reason
-  // from the character page (see _enrichDeaths). Runs after /exprecord.
+  // Character events (level advancements, deaths, level regressions),
+  // derived by diffing exp snapshots. A level increase is an advancement,
+  // a level decrease a regression, and an exp drop at the same level a
+  // death (exp only ever drops on death). A level decrease can only come
+  // from dying, so every regression also registers a matching death event
+  // (see _withRegressionDeaths). One event per character per day per type.
+  // Death rows are enriched with killer/reason from the character page
+  // (see _enrichDeaths). Runs hourly at :55, after currentexp/exprecord
+  // at :50, and does two diffs:
   //
-  // The movement between yesterday's and today's snapshots happened during
-  // YESTERDAY (the Tibia day between the two server saves), so events are
-  // dated yesterday -- the movement day -- matching how exp-gain attributes
-  // the same diff. Dating them today registered every event one day late.
+  // 1. Final daily events for YESTERDAY: yesterday's exp-record snapshot
+  //    against today's. The movement between the two snapshots happened
+  //    during yesterday (the Tibia day between the two server saves), so
+  //    events are dated yesterday -- the movement day -- matching how
+  //    exp-gain attributes the same diff. Dating them today registered
+  //    every event one day late.
+  // 2. Provisional intraday events for TODAY: today's exp-record baseline
+  //    (taken just after the server save) against the hourly current-exp
+  //    snapshot, dated today. There is no provisional flag in the schema:
+  //    rows dated the current Tibia day are provisional by definition and
+  //    become final when tomorrow's run recomputes them as yesterday's
+  //    diff. A character who crosses level 30 intraday is not in the
+  //    baseline, so no event is registered for them that day (known
+  //    limitation, same as the daily diff).
+  //
+  // Both diffs reconcile: rows for the date that are not in the freshly
+  // computed set are deleted. Intraday that removes flicker (a death
+  // whose exp was recovered past the baseline later in the day, an
+  // advancement lost to a death); in the final diff it removes yesterday's
+  // provisional orphans the same way. Reconciliation is skipped when the
+  // newer snapshot looks partial (worlds skipped while loading), so a
+  // partial snapshot never mass-deletes rows.
   @override
   Future<Response> events(Request request) async {
     try {
-      if (!await _exists('exp-record', <String, Object>{'date': DT.tibia.yesterday()}) ||
-          !await _exists('exp-record', <String, Object>{'date': DT.tibia.today()})) {
-        return ApiResponse.noContent();
+      String yesterdayDate = DT.tibia.yesterday();
+      String todayDate = DT.tibia.today();
+      bool hasYesterday = await _exists('exp-record', <String, Object>{'date': yesterdayDate});
+      bool hasToday = await _exists('exp-record', <String, Object>{'date': todayDate});
+      Record? todayBaseline = hasToday ? await _getWhere('exp-record', todayDate) : null;
+
+      int finalCount = 0;
+      int finalDeleted = 0;
+      bool didFinal = false;
+      if (hasYesterday && todayBaseline != null) {
+        Record yesterday = await _getWhere('exp-record', yesterdayDate);
+        List<Map<String, dynamic>> events = _getEvents(yesterday, todayBaseline, yesterdayDate);
+        events.addAll(await _getBoundaryRegressions(yesterday, todayBaseline, yesterdayDate));
+        events = _withRegressionDeaths(events);
+        finalCount = events.length;
+        print('ETL events final: $finalCount event(s) for $yesterdayDate');
+        // Single batch upsert on the (character, date, type) unique key
+        // instead of row-by-row inserts behind an "already ran" guard: a
+        // partial failure used to leave some of the day's rows in the
+        // table, the guard then treated the day as done, and the rest of
+        // the day's events were lost (issue #12). Upserting makes reruns
+        // idempotent, so a failed run can simply be retried. The event
+        // maps carry no killer/reason keys, so the upsert never wipes
+        // enrichment already filled on a death row.
+        if (events.isNotEmpty) {
+          await databaseClient.from('character-events').upsert(events, onConflict: 'character,date,type');
+        }
+        if (_isPartialSnapshot(yesterday, todayBaseline)) {
+          print('ETL events final: skipping reconciliation for $yesterdayDate, '
+              "today's snapshot looks partial (${_disappearedCount(yesterday, todayBaseline)} disappeared, "
+              '${yesterday.list.length} -> ${todayBaseline.list.length} characters)');
+        } else {
+          finalDeleted = await _reconcileEvents(yesterdayDate, events);
+        }
+        didFinal = true;
+      } else {
+        print('ETL events final skipped: missing exp-record snapshot(s) '
+            '(yesterday $yesterdayDate: $hasYesterday, today $todayDate: $hasToday)');
       }
-      Record yesterday = await _getWhere('exp-record', DT.tibia.yesterday());
-      Record today = await _getWhere('exp-record', DT.tibia.today());
-      List<Map<String, dynamic>> events = _getEvents(yesterday, today, DT.tibia.yesterday());
-      events.addAll(await _getBoundaryRegressions(yesterday, today, DT.tibia.yesterday()));
-      events = _withRegressionDeaths(events);
-      print('ETL events: ${events.length} event(s) for ${DT.tibia.yesterday()}');
-      if (events.isEmpty) {
-        await _enrichDeaths();
-        return ApiResponse.noContent();
+
+      ({int events, int deleted, bool ran}) intraday = (events: 0, deleted: 0, ran: false);
+      if (todayBaseline != null) {
+        intraday = await _runIntradayEvents(todayBaseline, todayDate);
+      } else {
+        // First hour after the server save, before /exprecord lands the
+        // baseline: nothing to diff current-exp against yet.
+        print('ETL events intraday skipped: no exp-record baseline for $todayDate yet');
       }
-      // Single batch upsert on the (character, date, type) unique key
-      // instead of row-by-row inserts behind an "already ran" guard: a
-      // partial failure used to leave some of today's rows in the table,
-      // the guard then treated the day as done, and the rest of the day's
-      // events were lost (issue #12). Upserting makes reruns idempotent,
-      // so a failed run can simply be retried.
-      await databaseClient.from('character-events').upsert(events, onConflict: 'character,date,type');
+
+      // Enrich after both diffs, so provisional deaths get killer/reason
+      // the same hour they appear. A provisional death's killer can be
+      // from an earlier death the same day if the character died, recovered
+      // and died again; the row is single per day/type and the latest
+      // same-day death wins on enrichment, which is acceptable.
       await _enrichDeaths();
+      print('ETL events done: final=$finalCount (deleted $finalDeleted) for $yesterdayDate, '
+          'provisional=${intraday.events} (deleted ${intraday.deleted}) for $todayDate');
+      if (!didFinal && !intraday.ran) return ApiResponse.noContent();
       return ApiResponse.success();
     } catch (e) {
       print('ETL events failed: $e');
       return ApiResponse.error(e);
     }
+  }
+
+  // Provisional intraday events for [todayDate]: diff today's exp-record
+  // [baseline] against the hourly current-exp snapshot. Skipped (logged,
+  // never failing the final diff) when current-exp is missing, stale
+  // (timestamped on an earlier Tibia day, e.g. the :50 refresh has not run
+  // yet after the server save -- diffing yesterday's current-exp against
+  // today's baseline would invent events), empty, or partial.
+  Future<({int events, int deleted, bool ran})> _runIntradayEvents(Record baseline, String todayDate) async {
+    try {
+      dynamic response = await databaseClient.from('current-exp').select().single();
+      String? currentExpDate = _tibiaDateFromGermanyTimestamp(response['timestamp']);
+      if (currentExpDate != todayDate) {
+        print('ETL events intraday skipped: current-exp timestamp "${response['timestamp']}" '
+            'is Tibia date $currentExpDate, not today $todayDate (stale or unparseable)');
+        return (events: 0, deleted: 0, ran: false);
+      }
+      Record current = Record.fromJson(response['data']);
+      if (current.list.isEmpty) {
+        print('ETL events intraday skipped: current-exp is empty');
+        return (events: 0, deleted: 0, ran: false);
+      }
+      if (_isPartialSnapshot(baseline, current)) {
+        print('ETL events intraday skipped: current-exp looks partial '
+            '(${_disappearedCount(baseline, current)} disappeared, '
+            '${baseline.list.length} -> ${current.list.length} characters); '
+            'not upserting or reconciling this hour');
+        return (events: 0, deleted: 0, ran: false);
+      }
+      List<Map<String, dynamic>> events = _getEvents(baseline, current, todayDate);
+      events.addAll(await _getBoundaryRegressions(baseline, current, todayDate));
+      events = _withRegressionDeaths(events);
+      print('ETL events provisional: ${events.length} event(s) for $todayDate '
+          '(current-exp timestamp "${response['timestamp']}")');
+      if (events.isNotEmpty) {
+        await databaseClient.from('character-events').upsert(events, onConflict: 'character,date,type');
+      }
+      int deleted = await _reconcileEvents(todayDate, events);
+      return (events: events.length, deleted: deleted, ran: true);
+    } catch (e) {
+      print('ETL events intraday failed: $e');
+      return (events: 0, deleted: 0, ran: false);
+    }
+  }
+
+  // Deletes character-events rows for [date] that are not in [events]
+  // (matched on character+type; the date is fixed), returning how many
+  // were deleted. Rows in the set -- including enriched death rows -- are
+  // never touched. A mass orphan count means something is wrong with the
+  // diff rather than that dozens of provisional events all reverted, so
+  // reconciliation is skipped instead of mass-deleting.
+  Future<int> _reconcileEvents(String date, List<Map<String, dynamic>> events) async {
+    List<dynamic> rows = await databaseClient.from('character-events').select().eq('date', date);
+    Set<String> keep = <String>{
+      for (final Map<String, dynamic> event in events) '${event['character']}|${event['type']}',
+    };
+    List<dynamic> orphans = rows
+        .where((dynamic row) => !keep.contains('${row['character']}|${row['type']}'))
+        .toList();
+    if (orphans.isEmpty) return 0;
+    const int maxReconcileDeletes = 50;
+    if (orphans.length > maxReconcileDeletes) {
+      print('ETL events reconcile $date skipped: ${orphans.length} orphan row(s) '
+          '(over $maxReconcileDeletes), refusing to mass-delete');
+      return 0;
+    }
+    for (final dynamic row in orphans) {
+      if (row['id'] != null) {
+        await databaseClient.from('character-events').delete().eq('id', row['id'] as Object);
+      } else {
+        await databaseClient
+            .from('character-events')
+            .delete()
+            .eq('character', row['character'] as Object)
+            .eq('date', date)
+            .eq('type', row['type'] as Object);
+      }
+      print('ETL events reconcile $date: deleted orphan ${row['character']} ${row['type']}');
+    }
+    return orphans.length;
+  }
+
+  // Characters present in [before] but absent from [after]. Cumulative
+  // over the diff window (a whole Tibia day for the final diff, since the
+  // baseline for intraday), so the threshold matches the boundary
+  // regression check: over 50 disappearances means a world was skipped
+  // while loading the newer snapshot, not dozens of deaths/departures. A
+  // total count drop over 10% is partial by the same reasoning.
+  int _disappearedCount(Record before, Record after) {
+    Set<String?> afterNames = after.list.map((HighscoresEntry e) => e.name).toSet();
+    return before.list.where((HighscoresEntry e) => e.name != null && !afterNames.contains(e.name)).length;
+  }
+
+  bool _isPartialSnapshot(Record before, Record after) =>
+      _disappearedCount(before, after) > 50 || after.list.length < before.list.length * 0.9;
+
+  // Tibia date of a DT.germany.timeStamp() value ("Dec 13 2026, 06:50:00
+  // CET"): Germany wall time is Tibia time plus 10 hours, so subtract 10
+  // hours from the parsed wall time. Null when unparseable.
+  String? _tibiaDateFromGermanyTimestamp(dynamic timestamp) {
+    if (timestamp is! String) return null;
+    RegExpMatch? match =
+        RegExp(r'^(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d{2}) (\d{4}), (\d{2}):(\d{2}):(\d{2})')
+            .firstMatch(timestamp);
+    if (match == null) return null;
+    const Map<String, int> months = <String, int>{
+      'Jan': 1,
+      'Feb': 2,
+      'Mar': 3,
+      'Apr': 4,
+      'May': 5,
+      'Jun': 6,
+      'Jul': 7,
+      'Aug': 8,
+      'Sep': 9,
+      'Oct': 10,
+      'Nov': 11,
+      'Dec': 12,
+    };
+    DateTime germanyWall = DateTime.utc(
+      int.parse(match.group(3)!),
+      months[match.group(1)!]!,
+      int.parse(match.group(2)!),
+      int.parse(match.group(4)!),
+      int.parse(match.group(5)!),
+      int.parse(match.group(6)!),
+    );
+    return germanyWall.subtract(const Duration(hours: 10)).toIso8601String().substring(0, 10);
   }
 
   // Manual events backfill: recomputes events for the last <days> movement
