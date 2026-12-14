@@ -608,7 +608,27 @@ class ETL implements IETL {
     };
     try {
       String cutoff = DateTime.parse(DT.tibia.today()).subtract(const Duration(days: 7)).toIso8601String().substring(0, 10);
-      List<dynamic> rows = await databaseClient.from('character-events').select().eq('type', 'death');
+      // Filter server-side (type + NULL killer + date window) and page
+      // through the result: selecting every death row ever and
+      // filtering in Dart silently truncated at the PostgREST
+      // ~1000-row cap once total deaths passed it, dropping recent
+      // placeholders without any error. The Dart filter below stays
+      // as a belt-and-braces check on the returned rows.
+      List<dynamic> rows = <dynamic>[];
+      const int pageSize = 1000;
+      for (int from = 0;; from += pageSize) {
+        List<dynamic> page = await databaseClient
+            .from('character-events')
+            .select()
+            .eq('type', 'death')
+            .isFilter('killer', null)
+            .gte('date', cutoff)
+            .order('date')
+            .order('id')
+            .range(from, from + pageSize - 1);
+        rows.addAll(page);
+        if (page.length < pageSize) break;
+      }
       List<dynamic> placeholders = rows
           .where((dynamic row) => row['killer'] == null && row['date'].toString().compareTo(cutoff) >= 0)
           .toList();
