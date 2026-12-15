@@ -353,10 +353,10 @@ class ETL implements IETL {
       }
 
       // Enrich after both diffs, so provisional deaths get killer/reason
-      // the same hour they appear. A provisional death's killer can be
-      // from an earlier death the same day if the character died, recovered
-      // and died again; the row is single per day/type and the latest
-      // same-day death wins on enrichment, which is acceptable.
+      // the same hour they appear. The row is single per day/type and the
+      // latest same-day death wins: if the character dies again later the
+      // same day, enrichment re-checks the already-filled row and updates
+      // killer/reason to the later death (issue #36).
       await _enrichDeaths();
       print('ETL events done: final=$finalCount (deleted $finalDeleted) for $yesterdayDate, '
           'provisional=${intraday.events} (deleted ${intraday.deleted}) for $todayDate');
@@ -575,18 +575,28 @@ class ETL implements IETL {
 
   // Death-reason enrichment (single-row version, no schema change):
   // death rows start as placeholders with NULL killer/reason. For each
-  // placeholder younger than 7 days, look the character up on
-  // TibiaData and fill killer/reason from the
-  // character page deaths list. Candidates are only deaths whose Tibia
-  // date equals the placeholder date (eligibility guard: deaths from
-  // earlier days may predate Rookgaard/no-vocation/level-30 eligibility
-  // and never create or fill rows). Multiple same-day deaths collapse
-  // into the single row for now (latest death wins, count logged);
-  // registering each death as its own row needs the death_time schema
-  // change. Reason is stored verbatim; assists are appended only when
-  // the verbatim reason does not already mention them. Per-character
-  // failures are logged and skipped, never failing the job; rows with
-  // no candidate stay NULL and are retried while younger than 7 days.
+  // death row younger than 7 days, look the character up on TibiaData
+  // and fill killer/reason from the character page deaths list.
+  // Already-enriched rows are re-checked in the same window (issue
+  // #36): the row is a single net-movement placeholder per
+  // character/day/type and the latest same-day death wins, so a later
+  // death the same day (or the final diff settling on a different death
+  // than the provisional one that was enriched) must replace the stored
+  // killer/reason instead of leaving the first death's details attached
+  // to the later death's event forever. A re-check that finds no
+  // candidate (character since left Rookgaard, death aged out of the
+  // lookup, transient shape change) keeps the stored values; only a
+  // differing latest match overwrites them. Candidates are only deaths
+  // whose Tibia date equals the row date (eligibility guard: deaths
+  // from earlier days may predate Rookgaard/no-vocation/level-30
+  // eligibility and never create or fill rows). Multiple same-day
+  // deaths collapse into the single row for now (latest death wins,
+  // count logged); registering each death as its own row needs the
+  // death_time schema change. Reason is stored verbatim; assists are
+  // appended only when the verbatim reason does not already mention
+  // them. Per-character failures are logged and skipped, never failing
+  // the job; placeholders with no candidate stay NULL and are retried
+  // while younger than 7 days.
   @override
   Future<Response> eventsEnrichDeaths(Request request) async {
     try {
@@ -602,6 +612,7 @@ class ETL implements IETL {
     Map<String, dynamic> summary = <String, dynamic>{
       'placeholders': 0,
       'filled': 0,
+      'refreshed': 0,
       'noCandidate': 0,
       'failed': 0,
       'details': <String>[],
@@ -609,17 +620,21 @@ class ETL implements IETL {
     try {
       String cutoff = DateTime.parse(DT.tibia.today()).subtract(const Duration(days: 7)).toIso8601String().substring(0, 10);
       List<dynamic> rows = await databaseClient.from('character-events').select().eq('type', 'death');
-      List<dynamic> placeholders = rows
-          .where((dynamic row) => row['killer'] == null && row['date'].toString().compareTo(cutoff) >= 0)
+      // Placeholders need filling; already-enriched rows in the window
+      // need re-checking in case a later same-day death replaced the
+      // death they were enriched from (issue #36).
+      List<dynamic> candidates = rows
+          .where((dynamic row) => row['date'].toString().compareTo(cutoff) >= 0)
           .toList();
-      summary['placeholders'] = placeholders.length;
-      if (placeholders.isEmpty) return summary;
+      summary['placeholders'] = candidates.where((dynamic row) => row['killer'] == null).length;
+      if (candidates.isEmpty) return summary;
 
-      // One character fetch per character, however many placeholder rows.
+      // One character fetch per character, however many candidate rows.
       Map<String, Map<String, dynamic>?> cache = <String, Map<String, dynamic>?>{};
-      for (final dynamic row in placeholders) {
+      for (final dynamic row in candidates) {
         try {
           String name = row['character'].toString();
+          bool isPlaceholder = row['killer'] == null;
           if (!cache.containsKey(name)) cache[name] = await _getCharacterFullData(name);
           Map<String, dynamic>? full = cache[name];
           if (full == null) {
@@ -628,16 +643,29 @@ class ETL implements IETL {
           }
           Map<String, dynamic>? match = _matchDeath(row, full);
           if (match == null) {
-            summary['noCandidate'] = (summary['noCandidate'] as int) + 1;
-            (summary['details'] as List<String>).add('$name ${row['date']}: ${_noMatchReason(row, full)}');
+            // An enriched row with no current candidate keeps its stored
+            // killer/reason; only placeholders count as unmatched.
+            if (isPlaceholder) {
+              summary['noCandidate'] = (summary['noCandidate'] as int) + 1;
+              (summary['details'] as List<String>).add('$name ${row['date']}: ${_noMatchReason(row, full)}');
+            }
+            continue;
+          }
+          if (!isPlaceholder && row['killer'] == match['killer'] && row['reason'] == match['reason']) {
             continue;
           }
           await databaseClient
               .from('character-events')
               .update(<String, Object>{'killer': match['killer'] as String, 'reason': match['reason'] as String})
               .eq('id', row['id'] as Object);
-          summary['filled'] = (summary['filled'] as int) + 1;
-          print('ETL enrich-deaths: $name ${row['date']} killer=${match['killer']}');
+          if (isPlaceholder) {
+            summary['filled'] = (summary['filled'] as int) + 1;
+            print('ETL enrich-deaths: $name ${row['date']} killer=${match['killer']}');
+          } else {
+            summary['refreshed'] = (summary['refreshed'] as int) + 1;
+            print('ETL enrich-deaths: $name ${row['date']} refreshed killer '
+                '${row['killer']} -> ${match['killer']} (later same-day death)');
+          }
         } catch (e) {
           summary['failed'] = (summary['failed'] as int) + 1;
           print('ETL enrich-deaths failed for ${row['character']} ${row['date']}: $e');
@@ -650,9 +678,9 @@ class ETL implements IETL {
     return summary;
   }
 
-  // Picks the death matching a placeholder row, or null. Eligibility:
+  // Picks the death matching a death row, or null. Eligibility:
   // character currently Rookgaard + no vocation; death Tibia date equals
-  // the placeholder date; level at death >= 30 (29 allowed for the
+  // the row date; level at death >= 30 (29 allowed for the
   // 30->29 boundary death pair, where the row level is 29 and
   // previous_level >= 30). Latest same-day death wins.
   Map<String, dynamic>? _matchDeath(dynamic row, Map<String, dynamic> full) {
