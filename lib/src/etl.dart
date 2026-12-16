@@ -681,8 +681,8 @@ class ETL implements IETL {
   // Expanded death rows matching a placeholder row. Eligibility:
   // character currently Rookgaard + no vocation; death Tibia date equals
   // the placeholder date; level at death >= 30 (29 allowed for the
-  // 30->29 boundary death pair, where the row level is 29 and
-  // previous_level >= 30).
+  // 30->29 boundary death pair, where the placeholder row level is
+  // the pre-drop level (<= 30) and previous_level >= 30).
   List<Map<String, dynamic>> _matchDeaths(dynamic row, Map<String, dynamic> full) {
     dynamic inner = full['character'];
     if (inner is! Map<String, dynamic>) return <Map<String, dynamic>>[];
@@ -702,7 +702,7 @@ class ETL implements IETL {
       DateTime? time = DateTime.tryParse(death['time']?.toString() ?? '');
       if (time == null || _tibiaDate(time.toUtc()) != date) continue;
       int level = (death['level'] as num?)?.toInt() ?? 0;
-      bool levelOk = level >= 30 || (level == 29 && rowLevel == 29 && previousLevel >= 30);
+      bool levelOk = level >= 30 || (level == 29 && rowLevel <= 30 && previousLevel >= 30);
       if (!levelOk) continue;
       candidates.add(death);
     }
@@ -850,7 +850,7 @@ class ETL implements IETL {
           'character': y.name,
           'world': y.world?.name,
           'type': type,
-          'level': level,
+          'level': type == 'death' ? y.level : level,
           'previous_level': y.level,
           'exp_before': y.value,
           // The character endpoint does not expose current exp and the
@@ -929,7 +929,10 @@ class ETL implements IETL {
           'character': t.name,
           'world': t.world?.name,
           'type': type,
-          'level': levelToday,
+          // Death rows show the level at death (before the drop); the
+          // paired regression row shows the new level. Enrichment later
+          // overwrites this with TibiaData's exact level at death.
+          'level': type == 'death' ? levelYesterday : levelToday,
           'previous_level': levelYesterday,
           'exp_before': valueYesterday,
           'exp_after': valueToday,
