@@ -520,8 +520,8 @@ class ETL implements IETL {
   @override
   Future<Response> eventsBackfill(Request request) async {
     int? days = int.tryParse(request.params['days'] ?? '');
-    if (days == null || days < 1 || days > 30) {
-      print('ETL events backfill rejected: invalid days "${request.params['days']}" (expected integer 1..30)');
+    if (days == null || days < 1 || days > 60) {
+      print('ETL events backfill rejected: invalid days "${request.params['days']}" (expected integer 1..60)');
       return ApiResponse.notAcceptable();
     }
 
@@ -530,7 +530,7 @@ class ETL implements IETL {
       List<Map<String, dynamic>> summary = <Map<String, dynamic>>[];
       DateTime today = DateTime.parse(DT.tibia.today());
       // Oldest first, so the summary reads chronologically. Each date is
-      // two snapshot reads plus one upsert, so even 30 days stays well
+      // two snapshot reads plus one upsert, so even 60 days stays
       // under the platform's ~270s request limit.
       for (int i = days; i >= 1; i--) {
         String date = today.subtract(Duration(days: i)).toIso8601String().substring(0, 10);
