@@ -12,6 +12,7 @@ import 'dart:async';
 /// - daily 09:57 UTC (after server save 10:00 Germany = 08/09 UTC and
 ///   after the 09:50 snapshot): expgain yesterday/last7/30/365
 /// - daily 10:02 UTC: rookmaster
+/// - daily 10:07 UTC: bazaar cache
 List<String> dueJobs(DateTime utc) {
   final List<String> jobs = <String>[];
   if (utc.minute % 5 == 0) jobs.add('online');
@@ -26,6 +27,7 @@ List<String> dueJobs(DateTime utc) {
     ]);
   }
   if (utc.hour == 10 && utc.minute == 2) jobs.add('rookmaster');
+  if (utc.hour == 10 && utc.minute == 7) jobs.add('bazaar');
   return jobs;
 }
 
