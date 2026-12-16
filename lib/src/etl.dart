@@ -613,7 +613,8 @@ class ETL implements IETL {
   @override
   Future<Response> eventsEnrichDeaths(Request request) async {
     try {
-      Map<String, dynamic> summary = await _enrichDeaths();
+      int days = int.tryParse(request.url.queryParameters['days'] ?? '') ?? 7;
+      Map<String, dynamic> summary = await _enrichDeaths(days: days.clamp(1, 90));
       return ApiResponse.success(data: summary);
     } catch (e) {
       print('ETL events enrich-deaths failed: $e');
@@ -621,7 +622,7 @@ class ETL implements IETL {
     }
   }
 
-  Future<Map<String, dynamic>> _enrichDeaths() async {
+  Future<Map<String, dynamic>> _enrichDeaths({int days = 7}) async {
     Map<String, dynamic> summary = <String, dynamic>{
       'placeholders': 0,
       'filled': 0,
@@ -631,7 +632,7 @@ class ETL implements IETL {
       'details': <String>[],
     };
     try {
-      String cutoff = DateTime.parse(DT.tibia.today()).subtract(const Duration(days: 7)).toIso8601String().substring(0, 10);
+      String cutoff = DateTime.parse(DT.tibia.today()).subtract(Duration(days: days)).toIso8601String().substring(0, 10);
       List<dynamic> placeholders = await databaseClient
           .from('character-events')
           .select('id,character,world,date,level,previous_level,exp_before,exp_after,death_time')
