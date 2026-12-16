@@ -295,10 +295,11 @@ class ETL implements IETL {
   //    limitation, same as the daily diff).
   //
   // Both diffs reconcile: rows for the date that are not in the freshly
-  // computed set are deleted. Intraday that removes flicker (a death
-  // whose exp was recovered past the baseline later in the day, an
-  // advancement lost to a death); in the final diff it removes yesterday's
-  // provisional orphans the same way. Reconciliation is skipped when the
+  // computed set are deleted, except death rows (see _reconcileEvents).
+  // Intraday that removes level flicker (an advancement lost to a death,
+  // a regression recovered later in the day); in the final diff it
+  // removes yesterday's provisional level orphans the same way.
+  // Reconciliation is skipped when the
   // newer snapshot looks partial (worlds skipped while loading), so a
   // partial snapshot never mass-deletes rows.
   @override
@@ -424,9 +425,12 @@ class ETL implements IETL {
     List<dynamic> orphans = rows
         .where((dynamic row) =>
             !keep.contains('${row['character']}|${row['type']}') &&
-            // Expanded real deaths stay even if the net diff no longer
-            // computes a placeholder (exp recovered after dying).
-            !(row['type'] == 'death' && !_isSentinelDeath(row)))
+            // Death rows are never reconciled away: a detected death
+            // stays even if exp/level recovered past the baseline
+            // before enrichment confirmed it. Enrichment replaces the
+            // placeholder with real death rows; an unconfirmed
+            // placeholder is kept rather than risk losing the death.
+            row['type'] != 'death')
         .toList();
     if (orphans.isEmpty) return 0;
     const int maxReconcileDeletes = 50;
@@ -910,8 +914,9 @@ class ETL implements IETL {
       // both share date/exp_after and the API tie-breaks regression
       // before death). Same-level exp drop is a death only. Intraday
       // flicker needs no special case: if the movement reverses, neither
-      // row is in the recomputed set and _reconcileEvents deletes both
-      // provisional orphans for today; historical dates are never
+      // row is in the recomputed set and _reconcileEvents deletes the
+      // provisional level orphan for today (the death row stays, see
+      // _reconcileEvents); historical dates are never
       // reconciled except yesterday's final diff.
       List<String> types;
       if (levelToday > levelYesterday) {
