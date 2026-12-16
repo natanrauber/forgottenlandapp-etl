@@ -608,10 +608,12 @@ class ETL implements IETL {
     };
     try {
       String cutoff = DateTime.parse(DT.tibia.today()).subtract(const Duration(days: 7)).toIso8601String().substring(0, 10);
-      List<dynamic> rows = await databaseClient.from('character-events').select().eq('type', 'death');
-      List<dynamic> placeholders = rows
-          .where((dynamic row) => row['killer'] == null && row['date'].toString().compareTo(cutoff) >= 0)
-          .toList();
+      List<dynamic> placeholders = await databaseClient
+          .from('character-events')
+          .select('id,character,date,level,previous_level,killer')
+          .eq('type', 'death')
+          .filter('killer', 'is', null)
+          .gte('date', cutoff);
       summary['placeholders'] = placeholders.length;
       if (placeholders.isEmpty) return summary;
 
@@ -1000,7 +1002,11 @@ class ETL implements IETL {
   }
 
   Future<bool> _exists(String table, Map<String, Object> query) async {
-    List<dynamic> response = await databaseClient.from(table).select().match(query);
+    // Column pruning: select() would download the whole row including
+    // the large `data` JSON blob just to check existence (major
+    // Supabase egress driver: onlinetime period checks run every 5 min).
+    List<dynamic> response =
+        await databaseClient.from(table).select('date').match(query).limit(1);
     return response.isNotEmpty;
   }
 
