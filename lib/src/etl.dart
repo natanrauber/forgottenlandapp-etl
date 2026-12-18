@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'dart:math';
 
 import 'package:forgottenlandapp_adapters/adapters.dart';
@@ -5,6 +6,7 @@ import 'package:forgottenlandapp_models/models.dart';
 import 'package:forgottenlandapp_utils/utils.dart';
 import 'package:shelf/shelf.dart';
 import 'package:shelf_router/shelf_router.dart';
+import 'package:universal_html/controller.dart';
 
 abstract class IETL {
   Future<Response> expRecord(Request request);
@@ -19,6 +21,7 @@ abstract class IETL {
   Future<Response> eventsEnrichDeaths(Request request);
   Future<Response> registerOnlinePlayers(Request request);
   Future<Response> rookmaster(Request request);
+  Future<Response> bazaar(Request request);
   Future<Response> calcSkillPoints(Request request);
 }
 
@@ -1419,5 +1422,74 @@ class ETL implements IETL {
     for (HighscoresEntry e in record.list) {
       e.rank = record.list.indexOf(e) + 1;
     }
+  }
+
+  @override
+  Future<Response> bazaar(Request request) async {
+    try {
+      final Bazaar bazaar = await _scrapeBazaar();
+      final Map<String, dynamic> data = bazaar.toJson()
+        ..['updated_at'] = DateTime.now().toUtc().toIso8601String();
+      await databaseClient.from('bazaar').upsert(<String, dynamic>{
+        'world': 'All',
+        'data': data,
+        'timestamp': DT.germany.timeStamp(),
+      }, onConflict: 'world');
+      print('ETL bazaar: cached ${bazaar.auctions.length} auctions');
+      return ApiResponse.success();
+    } catch (e) {
+      // Keep the previous cache row: API serves it stale instead of
+      // scraping Tibia.com per request (intermittent security block).
+      print('ETL bazaar failed, keeping previous cache: $e');
+      return ApiResponse.error(e);
+    }
+  }
+
+  Future<Bazaar> _scrapeBazaar() async {
+    int page = 1;
+    final List<dynamic> auctions = <dynamic>[];
+    List<dynamic> auxList = <dynamic>[];
+    final WindowController controller = WindowController();
+    do {
+      auxList = <dynamic>[];
+      int? statusCode;
+      await controller.openHttp(
+        method: 'GET',
+        uri: Uri.parse(
+          'https://www.tibia.com/charactertrade/?subtopic=currentcharactertrades&filter_profession=1&currentpage=$page',
+        ),
+        onRequest: (HttpClientRequest request) {
+          request.headers.set(
+            HttpHeaders.userAgentHeader,
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+            '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+          );
+          request.headers.set(HttpHeaders.acceptLanguageHeader, 'en-US,en;q=0.9');
+        },
+        onResponse: (HttpClientResponse response) {
+          statusCode = response.statusCode;
+        },
+      );
+      if (statusCode != HttpStatus.ok) {
+        throw HttpException(
+          'Tibia.com character trades page $page returned HTTP $statusCode',
+        );
+      }
+      auxList.addAll(controller.window.document.querySelectorAll('div.Auction').toList());
+      final String? bodyText = controller.window.document.querySelector('body')?.text;
+      final RegExpMatch? results = RegExp(r'Results:\s*([\d,]+)').firstMatch(bodyText ?? '');
+      print('bazaar scrape page $page: HTTP $statusCode, '
+          '${auxList.length} auction cards, results=${results?.group(1) ?? 'unknown'}');
+      if (page == 1 && auxList.isEmpty && results == null) {
+        throw const HttpException('Tibia.com bazaar: no auction cards and no Results count (security block?)');
+      }
+      auctions.addAll(auxList);
+      page++;
+    } while (auctions.length % 25 == 0 && auxList.isNotEmpty);
+    final Bazaar bazaar = Bazaar.fromListDivElement(auctions);
+    if (auctions.isNotEmpty && bazaar.auctions.isEmpty) {
+      throw const FormatException('Tibia.com bazaar: cards found but none parsed');
+    }
+    return bazaar;
   }
 }
