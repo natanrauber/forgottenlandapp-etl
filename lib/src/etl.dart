@@ -636,11 +636,23 @@ class ETL implements IETL {
     };
     try {
       String cutoff = DateTime.parse(DT.tibia.today()).subtract(Duration(days: days)).toIso8601String().substring(0, 10);
-      List<dynamic> placeholders = await databaseClient
-          .from('character-events')
-          .select('id,character,world,date,level,previous_level,exp_before,exp_after,death_time')
-          .eq('type', 'death')
-          .gte('date', cutoff);
+      // Page through the result: a single select silently truncates at
+      // the PostgREST ~1000-row cap once deaths in the window pass it,
+      // dropping placeholders without any error.
+      List<dynamic> placeholders = <dynamic>[];
+      const int pageSize = 1000;
+      for (int from = 0;; from += pageSize) {
+        List<dynamic> page = await databaseClient
+            .from('character-events')
+            .select('id,character,world,date,level,previous_level,exp_before,exp_after,death_time')
+            .eq('type', 'death')
+            .gte('date', cutoff)
+            .order('date')
+            .order('id')
+            .range(from, from + pageSize - 1);
+        placeholders.addAll(page);
+        if (page.length < pageSize) break;
+      }
       placeholders = placeholders.where((dynamic row) => _isSentinelDeath(row)).toList();
       summary['placeholders'] = placeholders.length;
       if (placeholders.isEmpty) return summary;
