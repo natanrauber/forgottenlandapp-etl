@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:math';
 
 import 'package:forgottenlandapp_adapters/adapters.dart';
@@ -6,6 +7,7 @@ import 'package:forgottenlandapp_models/models.dart';
 import 'package:forgottenlandapp_utils/utils.dart';
 import 'package:shelf/shelf.dart';
 import 'package:shelf_router/shelf_router.dart';
+import 'package:universal_html/controller.dart';
 
 abstract class IETL {
   Future<Response> expRecord(Request request);
@@ -20,6 +22,7 @@ abstract class IETL {
   Future<Response> eventsEnrichDeaths(Request request);
   Future<Response> registerOnlinePlayers(Request request);
   Future<Response> rookmaster(Request request);
+  Future<Response> bazaar(Request request);
   Future<Response> calcSkillPoints(Request request);
 }
 
@@ -326,10 +329,11 @@ class ETL implements IETL {
   //    limitation, same as the daily diff).
   //
   // Both diffs reconcile: rows for the date that are not in the freshly
-  // computed set are deleted. Intraday that removes flicker (a death
-  // whose exp was recovered past the baseline later in the day, an
-  // advancement lost to a death); in the final diff it removes yesterday's
-  // provisional orphans the same way. Reconciliation is skipped when the
+  // computed set are deleted, except death rows (see _reconcileEvents).
+  // Intraday that removes level flicker (an advancement lost to a death,
+  // a regression recovered later in the day); in the final diff it
+  // removes yesterday's provisional level orphans the same way.
+  // Reconciliation is skipped when the
   // newer snapshot looks partial (worlds skipped while loading), so a
   // partial snapshot never mass-deletes rows.
   @override
@@ -350,7 +354,7 @@ class ETL implements IETL {
         events.addAll(await _getBoundaryDeaths(yesterday, todayBaseline, yesterdayDate));
         finalCount = events.length;
         print('ETL events final: $finalCount event(s) for $yesterdayDate');
-        // Single batch upsert on the (character, date, type) unique key
+        // Single batch upsert on the (character, date, type, death_time) unique key
         // instead of row-by-row inserts behind an "already ran" guard: a
         // partial failure used to leave some of the day's rows in the
         // table, the guard then treated the day as done, and the rest of
@@ -359,7 +363,7 @@ class ETL implements IETL {
         // maps carry no killer/reason keys, so the upsert never wipes
         // enrichment already filled on a death row.
         if (events.isNotEmpty) {
-          await databaseClient.from('character-events').upsert(events, onConflict: 'character,date,type');
+          await databaseClient.from('character-events').upsert(await _withoutExpandedDeaths(events), onConflict: 'character,date,type,death_time');
         }
         if (_isPartialSnapshot(yesterday, todayBaseline)) {
           print('ETL events final: skipping reconciliation for $yesterdayDate, '
@@ -431,7 +435,7 @@ class ETL implements IETL {
       print('ETL events provisional: ${events.length} event(s) for $todayDate '
           '(current-exp timestamp "${response['timestamp']}")');
       if (events.isNotEmpty) {
-        await databaseClient.from('character-events').upsert(events, onConflict: 'character,date,type');
+        await databaseClient.from('character-events').upsert(await _withoutExpandedDeaths(events), onConflict: 'character,date,type,death_time');
       }
       int deleted = await _reconcileEvents(todayDate, events);
       return (events: events.length, deleted: deleted, ran: true);
@@ -453,7 +457,14 @@ class ETL implements IETL {
       for (final Map<String, dynamic> event in events) '${event['character']}|${event['type']}',
     };
     List<dynamic> orphans = rows
-        .where((dynamic row) => !keep.contains('${row['character']}|${row['type']}'))
+        .where((dynamic row) =>
+            !keep.contains('${row['character']}|${row['type']}') &&
+            // Death rows are never reconciled away: a detected death
+            // stays even if exp/level recovered past the baseline
+            // before enrichment confirmed it. Enrichment replaces the
+            // placeholder with real death rows; an unconfirmed
+            // placeholder is kept rather than risk losing the death.
+            row['type'] != 'death')
         .toList();
     if (orphans.isEmpty) return 0;
     const int maxReconcileDeletes = 50;
@@ -533,7 +544,7 @@ class ETL implements IETL {
   // are dated the day the movement happened. Dates whose snapshots are
   // missing are skipped
   // and reported, never failing the whole run. Upserting on the
-  // (character, date, type) unique key makes reruns idempotent, so this
+  // (character, date, type, death_time) unique key makes reruns idempotent, so this
   // can be triggered repeatedly (e.g. /events/backfill/10) without
   // duplicating rows. Manual trigger only: no cron calls this.
   //
@@ -547,8 +558,8 @@ class ETL implements IETL {
   @override
   Future<Response> eventsBackfill(Request request) async {
     int? days = int.tryParse(request.params['days'] ?? '');
-    if (days == null || days < 1 || days > 30) {
-      print('ETL events backfill rejected: invalid days "${request.params['days']}" (expected integer 1..30)');
+    if (days == null || days < 1 || days > 60) {
+      print('ETL events backfill rejected: invalid days "${request.params['days']}" (expected integer 1..60)');
       return ApiResponse.notAcceptable();
     }
 
@@ -557,7 +568,7 @@ class ETL implements IETL {
       List<Map<String, dynamic>> summary = <Map<String, dynamic>>[];
       DateTime today = DateTime.parse(DT.tibia.today());
       // Oldest first, so the summary reads chronologically. Each date is
-      // two snapshot reads plus one upsert, so even 30 days stays well
+      // two snapshot reads plus one upsert, so even 60 days stays
       // under the platform's ~270s request limit.
       for (int i = days; i >= 1; i--) {
         String date = today.subtract(Duration(days: i)).toIso8601String().substring(0, 10);
@@ -594,7 +605,7 @@ class ETL implements IETL {
         events.addAll(await _getBoundaryDeaths(previous, current, date));
       }
       if (events.isNotEmpty) {
-        await databaseClient.from('character-events').upsert(events, onConflict: 'character,date,type');
+        await databaseClient.from('character-events').upsert(await _withoutExpandedDeaths(events), onConflict: 'character,date,type,death_time');
       }
       print('ETL events backfill $date: ${events.length} event(s) upserted');
       return <String, dynamic>{'date': date, 'events': events.length};
@@ -604,24 +615,44 @@ class ETL implements IETL {
     }
   }
 
-  // Death-reason enrichment (single-row version, no schema change):
+  bool _isSentinelDeath(dynamic row) =>
+      row['death_time']?.toString().startsWith('${row['date']}T00:00:00') ?? true;
+
+  // Drops placeholder deaths already expanded into real death rows, so
+  // reruns never resurrect the placeholder next to its expansions.
+  Future<List<Map<String, dynamic>>> _withoutExpandedDeaths(List<Map<String, dynamic>> events) async {
+    if (!events.any((Map<String, dynamic> e) => e['type'] == 'death')) return events;
+    List<dynamic> rows = await databaseClient
+        .from('character-events')
+        .select('character,date,death_time')
+        .eq('type', 'death')
+        .eq('date', events.first['date'] as Object);
+    Set<String> expanded = <String>{
+      for (final dynamic row in rows)
+        if (!_isSentinelDeath(row)) '${row['character']}|${row['date']}',
+    };
+    return events
+        .where((Map<String, dynamic> e) => e['type'] != 'death' || !expanded.contains('${e['character']}|${e['date']}'))
+        .toList();
+  }
+
+  // Death-reason enrichment (multi-death expansion):
   // death rows start as placeholders with NULL killer/reason. For each
   // placeholder younger than 7 days, look the character up on
   // TibiaData and fill killer/reason from the
   // character page deaths list. Candidates are only deaths whose Tibia
   // date equals the placeholder date (eligibility guard: deaths from
   // earlier days may predate Rookgaard/no-vocation/level-30 eligibility
-  // and never create or fill rows). Multiple same-day deaths collapse
-  // into the single row for now (latest death wins, count logged);
-  // registering each death as its own row needs the death_time schema
-  // change. Reason is stored verbatim; assists are appended only when
-  // the verbatim reason does not already mention them. Per-character
+  // and never create or fill rows). Each same-day death becomes its own
+  // row (real death_time, assists in their own column, reason verbatim)
+  // and the sentinel placeholder is deleted. Per-character
   // failures are logged and skipped, never failing the job; rows with
   // no candidate stay NULL and are retried while younger than 7 days.
   @override
   Future<Response> eventsEnrichDeaths(Request request) async {
     try {
-      Map<String, dynamic> summary = await _enrichDeaths();
+      int days = int.tryParse(request.url.queryParameters['days'] ?? '') ?? 7;
+      Map<String, dynamic> summary = await _enrichDeaths(days: days.clamp(1, 90));
       return ApiResponse.success(data: summary);
     } catch (e) {
       print('ETL events enrich-deaths failed: $e');
@@ -629,20 +660,23 @@ class ETL implements IETL {
     }
   }
 
-  Future<Map<String, dynamic>> _enrichDeaths() async {
+  Future<Map<String, dynamic>> _enrichDeaths({int days = 7}) async {
     Map<String, dynamic> summary = <String, dynamic>{
       'placeholders': 0,
       'filled': 0,
+      'expandedRows': 0,
       'noCandidate': 0,
       'failed': 0,
       'details': <String>[],
     };
     try {
-      String cutoff = DateTime.parse(DT.tibia.today()).subtract(const Duration(days: 7)).toIso8601String().substring(0, 10);
-      List<dynamic> rows = await databaseClient.from('character-events').select().eq('type', 'death');
-      List<dynamic> placeholders = rows
-          .where((dynamic row) => row['killer'] == null && row['date'].toString().compareTo(cutoff) >= 0)
-          .toList();
+      String cutoff = DateTime.parse(DT.tibia.today()).subtract(Duration(days: days)).toIso8601String().substring(0, 10);
+      List<dynamic> placeholders = await databaseClient
+          .from('character-events')
+          .select('id,character,world,date,level,previous_level,exp_before,exp_after,death_time')
+          .eq('type', 'death')
+          .gte('date', cutoff);
+      placeholders = placeholders.where((dynamic row) => _isSentinelDeath(row)).toList();
       summary['placeholders'] = placeholders.length;
       if (placeholders.isEmpty) return summary;
 
@@ -657,18 +691,19 @@ class ETL implements IETL {
             summary['failed'] = (summary['failed'] as int) + 1;
             continue;
           }
-          Map<String, dynamic>? match = _matchDeath(row, full);
-          if (match == null) {
+          List<Map<String, dynamic>> matches = _matchDeaths(row, full);
+          if (matches.isEmpty) {
             summary['noCandidate'] = (summary['noCandidate'] as int) + 1;
             (summary['details'] as List<String>).add('$name ${row['date']}: ${_noMatchReason(row, full)}');
             continue;
           }
           await databaseClient
               .from('character-events')
-              .update(<String, Object>{'killer': match['killer'] as String, 'reason': match['reason'] as String})
-              .eq('id', row['id'] as Object);
+              .upsert(matches, onConflict: 'character,date,type,death_time');
+          await databaseClient.from('character-events').delete().eq('id', row['id'] as Object);
           summary['filled'] = (summary['filled'] as int) + 1;
-          print('ETL enrich-deaths: $name ${row['date']} killer=${match['killer']}');
+          summary['expandedRows'] = (summary['expandedRows'] as int) + matches.length;
+          print('ETL enrich-deaths: $name ${row['date']} expanded into ${matches.length} death row(s)');
         } catch (e) {
           summary['failed'] = (summary['failed'] as int) + 1;
           print('ETL enrich-deaths failed for ${row['character']} ${row['date']}: $e');
@@ -681,20 +716,20 @@ class ETL implements IETL {
     return summary;
   }
 
-  // Picks the death matching a placeholder row, or null. Eligibility:
+  // Expanded death rows matching a placeholder row. Eligibility:
   // character currently Rookgaard + no vocation; death Tibia date equals
   // the placeholder date; level at death >= 30 (29 allowed for the
-  // 30->29 boundary death pair, where the row level is 29 and
-  // previous_level >= 30). Latest same-day death wins.
-  Map<String, dynamic>? _matchDeath(dynamic row, Map<String, dynamic> full) {
+  // 30->29 boundary death pair, where the placeholder row level is
+  // the pre-drop level (<= 30) and previous_level >= 30).
+  List<Map<String, dynamic>> _matchDeaths(dynamic row, Map<String, dynamic> full) {
     dynamic inner = full['character'];
-    if (inner is! Map<String, dynamic>) return null;
+    if (inner is! Map<String, dynamic>) return <Map<String, dynamic>>[];
     String vocation = (inner['vocation'] as String? ?? '').toLowerCase();
     String residence = (inner['residence'] as String? ?? '').toLowerCase();
-    if (residence != 'rookgaard' || (vocation.isNotEmpty && vocation != 'none')) return null;
+    if (residence != 'rookgaard' || (vocation.isNotEmpty && vocation != 'none')) return <Map<String, dynamic>>[];
 
     dynamic deaths = full['deaths'];
-    if (deaths is! List) return null;
+    if (deaths is! List) return <Map<String, dynamic>>[];
     String date = row['date'].toString();
     int rowLevel = (row['level'] as num?)?.toInt() ?? 0;
     int previousLevel = (row['previous_level'] as num?)?.toInt() ?? 0;
@@ -705,33 +740,29 @@ class ETL implements IETL {
       DateTime? time = DateTime.tryParse(death['time']?.toString() ?? '');
       if (time == null || _tibiaDate(time.toUtc()) != date) continue;
       int level = (death['level'] as num?)?.toInt() ?? 0;
-      bool levelOk = level >= 30 || (level == 29 && rowLevel == 29 && previousLevel >= 30);
+      bool levelOk = level >= 30 || (level == 29 && rowLevel <= 30 && previousLevel >= 30);
       if (!levelOk) continue;
       candidates.add(death);
     }
-    if (candidates.isEmpty) return null;
-    candidates.sort((Map<String, dynamic> a, Map<String, dynamic> b) =>
-        (a['time']?.toString() ?? '').compareTo(b['time']?.toString() ?? ''));
-    if (candidates.length > 1) {
-      print('ETL enrich-deaths: ${row['character']} $date has ${candidates.length} same-day deaths, '
-          'single-row version keeps the latest (expansion needs death_time schema)');
-    }
-    Map<String, dynamic> death = candidates.last;
-
-    List<String> killers = _names(death['killers']);
-    List<String> assists = _names(death['assists']);
-    String reason = death['reason']?.toString() ?? '';
-    if (reason.isEmpty && killers.isNotEmpty) reason = 'Died at Level ${death['level']} by ${killers.join(', ')}.';
-    // Assists shown too, without duplicating what the verbatim reason
-    // already says.
-    List<String> missingAssists = assists.where((String a) => !reason.contains(a)).toList();
-    if (missingAssists.isNotEmpty) {
-      reason = '$reason Assisted by ${missingAssists.join(', ')}.';
-    }
-    return <String, dynamic>{
-      'killer': killers.isEmpty ? 'unknown' : killers.join(', '),
-      'reason': reason,
-    };
+    return <Map<String, dynamic>>[
+      for (final Map<String, dynamic> death in candidates)
+        <String, dynamic>{
+          'character': row['character'],
+          'world': row['world'],
+          'type': 'death',
+          'level': (death['level'] as num?)?.toInt() ?? row['level'],
+          'previous_level': row['previous_level'],
+          'exp_before': row['exp_before'],
+          'exp_after': row['exp_after'],
+          'date': date,
+          'death_time': DateTime.parse(death['time'].toString()).toUtc().toIso8601String(),
+          'killer': _names(death['killers']).isEmpty ? 'unknown' : _names(death['killers']).join(', '),
+          'assists': _names(death['assists']).isEmpty ? null : _names(death['assists']).join(', '),
+          'reason': (death['reason']?.toString().isNotEmpty ?? false)
+              ? death['reason'].toString()
+              : 'Died at Level ${death['level']} by ${_names(death['killers']).join(', ')}.',
+        },
+    ];
   }
 
   // Why a placeholder found no candidate, for the enrich summary/log:
@@ -857,7 +888,7 @@ class ETL implements IETL {
           'character': y.name,
           'world': y.world?.name,
           'type': type,
-          'level': level,
+          'level': type == 'death' ? y.level : level,
           'previous_level': y.level,
           'exp_before': y.value,
           // The character endpoint does not expose current exp and the
@@ -865,6 +896,7 @@ class ETL implements IETL {
           // (a floor; the real value is between this and exp_before).
           'exp_after': _minExpForLevel(level),
           'date': date,
+          'death_time': '${date}T00:00:00Z',
         });
       }
     }
@@ -916,8 +948,9 @@ class ETL implements IETL {
       // both share date/exp_after and the API tie-breaks regression
       // before death). Same-level exp drop is a death only. Intraday
       // flicker needs no special case: if the movement reverses, neither
-      // row is in the recomputed set and _reconcileEvents deletes both
-      // provisional orphans for today; historical dates are never
+      // row is in the recomputed set and _reconcileEvents deletes the
+      // provisional level orphan for today (the death row stays, see
+      // _reconcileEvents); historical dates are never
       // reconciled except yesterday's final diff.
       List<String> types;
       if (levelToday > levelYesterday) {
@@ -935,11 +968,15 @@ class ETL implements IETL {
           'character': t.name,
           'world': t.world?.name,
           'type': type,
-          'level': levelToday,
+          // Death rows show the level at death (before the drop); the
+          // paired regression row shows the new level. Enrichment later
+          // overwrites this with TibiaData's exact level at death.
+          'level': type == 'death' ? levelYesterday : levelToday,
           'previous_level': levelYesterday,
           'exp_before': valueYesterday,
           'exp_after': valueToday,
           'date': date,
+          'death_time': '${date}T00:00:00Z',
         });
       }
     }
@@ -1031,7 +1068,11 @@ class ETL implements IETL {
   }
 
   Future<bool> _exists(String table, Map<String, Object> query) async {
-    List<dynamic> response = await databaseClient.from(table).select().match(query);
+    // Column pruning: select() would download the whole row including
+    // the large `data` JSON blob just to check existence (major
+    // Supabase egress driver: onlinetime period checks run every 5 min).
+    List<dynamic> response =
+        await databaseClient.from(table).select('date').match(query).limit(1);
     return response.isNotEmpty;
   }
 
@@ -1420,5 +1461,74 @@ class ETL implements IETL {
     for (HighscoresEntry e in record.list) {
       e.rank = record.list.indexOf(e) + 1;
     }
+  }
+
+  @override
+  Future<Response> bazaar(Request request) async {
+    try {
+      final Bazaar bazaar = await _scrapeBazaar();
+      final Map<String, dynamic> data = bazaar.toJson()
+        ..['updated_at'] = DateTime.now().toUtc().toIso8601String();
+      await databaseClient.from('bazaar').upsert(<String, dynamic>{
+        'world': 'All',
+        'data': data,
+        'timestamp': DT.germany.timeStamp(),
+      }, onConflict: 'world');
+      print('ETL bazaar: cached ${bazaar.auctions.length} auctions');
+      return ApiResponse.success();
+    } catch (e) {
+      // Keep the previous cache row: API serves it stale instead of
+      // scraping Tibia.com per request (intermittent security block).
+      print('ETL bazaar failed, keeping previous cache: $e');
+      return ApiResponse.error(e);
+    }
+  }
+
+  Future<Bazaar> _scrapeBazaar() async {
+    int page = 1;
+    final List<dynamic> auctions = <dynamic>[];
+    List<dynamic> auxList = <dynamic>[];
+    final WindowController controller = WindowController();
+    do {
+      auxList = <dynamic>[];
+      int? statusCode;
+      await controller.openHttp(
+        method: 'GET',
+        uri: Uri.parse(
+          'https://www.tibia.com/charactertrade/?subtopic=currentcharactertrades&filter_profession=1&currentpage=$page',
+        ),
+        onRequest: (HttpClientRequest request) {
+          request.headers.set(
+            HttpHeaders.userAgentHeader,
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+            '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+          );
+          request.headers.set(HttpHeaders.acceptLanguageHeader, 'en-US,en;q=0.9');
+        },
+        onResponse: (HttpClientResponse response) {
+          statusCode = response.statusCode;
+        },
+      );
+      if (statusCode != HttpStatus.ok) {
+        throw HttpException(
+          'Tibia.com character trades page $page returned HTTP $statusCode',
+        );
+      }
+      auxList.addAll(controller.window.document.querySelectorAll('div.Auction').toList());
+      final String? bodyText = controller.window.document.querySelector('body')?.text;
+      final RegExpMatch? results = RegExp(r'Results:\s*([\d,]+)').firstMatch(bodyText ?? '');
+      print('bazaar scrape page $page: HTTP $statusCode, '
+          '${auxList.length} auction cards, results=${results?.group(1) ?? 'unknown'}');
+      if (page == 1 && auxList.isEmpty && results == null) {
+        throw const HttpException('Tibia.com bazaar: no auction cards and no Results count (security block?)');
+      }
+      auctions.addAll(auxList);
+      page++;
+    } while (auctions.length % 25 == 0 && auxList.isNotEmpty);
+    final Bazaar bazaar = Bazaar.fromListDivElement(auctions);
+    if (auctions.isNotEmpty && bazaar.auctions.isEmpty) {
+      throw const FormatException('Tibia.com bazaar: cards found but none parsed');
+    }
+    return bazaar;
   }
 }
