@@ -44,6 +44,7 @@ final Router _router = Router()
   ..get('/expgain+last365days', (Request r) => _etl.expGainedLast365Days(r))
   ..get('/online', (Request r) => _etl.registerOnlinePlayers(r))
   ..get('/rookmaster', (Request r) => _etl.rookmaster(r))
+  ..get('/bazaar', (Request r) => _etl.bazaar(r))
   ..get('/events', (Request r) => _etl.events(r))
   ..get('/events/backfill/<days>', (Request r) => _etl.eventsBackfill(r))
   ..get('/events/enrich-deaths', (Request r) => _etl.eventsEnrichDeaths(r))
@@ -80,6 +81,7 @@ void main(List<String> args) async {
           _etl.expGainedLast365Days(_jobRequest('/expgain+last365days')),
       'events': () async => _etl.events(_jobRequest('/events')),
       'rookmaster': () async => _etl.rookmaster(_jobRequest('/rookmaster')),
+      'bazaar': () async => _etl.bazaar(_jobRequest('/bazaar')),
     }).start();
   } else {
     print(
