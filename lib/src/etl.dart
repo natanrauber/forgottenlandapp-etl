@@ -186,7 +186,8 @@ class ETL implements IETL {
   @override
   Future<Response> expGainedToday(Request request) async {
     try {
-      Record result = await _calcExpGainToday();
+      Record? result = await _calcExpGainToday();
+      if (result == null) return ApiResponse.noContent();
       _recordAddMissingRank(result);
       if (result.list.isEmpty) return ApiResponse.noContent();
       await _saveExpGain('exp-gain-today', DT.tibia.today(), result, deleteOlder: true, canUpdate: true);
@@ -196,9 +197,11 @@ class ETL implements IETL {
     }
   }
 
-  Future<Record> _calcExpGainToday() async {
-    Record start = await _getWhere('exp-record', DT.tibia.today());
-    dynamic response = await databaseClient.from('current-exp').select().single();
+  Future<Record?> _calcExpGainToday() async {
+    Record? start = await _getExpRecord(DT.tibia.today());
+    if (start == null) return null;
+    dynamic response = await databaseClient.from('current-exp').select().eq('world', 'All').maybeSingle();
+    if (response == null) return null;
     Record end = Record.fromJson(response['data']);
     Record result = Record(list: <HighscoresEntry>[]);
     result.list.addAll(_getExpDiff(start, end));
@@ -213,7 +216,8 @@ class ETL implements IETL {
     }
 
     try {
-      Record result = await _getExpGainRange(DT.tibia.yesterday(), DT.tibia.today());
+      Record? result = await _getExpGainRange(DT.tibia.yesterday(), DT.tibia.today());
+      if (result == null) return ApiResponse.noContent();
       _recordAddMissingRank(result);
       if (result.list.isEmpty) return ApiResponse.noContent();
       await _saveExpGain('exp-gain-last-day', DT.tibia.yesterday(), result, deleteOlder: false);
@@ -230,7 +234,8 @@ class ETL implements IETL {
     }
 
     try {
-      Record result = await _getExpGainRange(DT.tibia.aWeekAgo(), DT.tibia.today());
+      Record? result = await _getExpGainRange(DT.tibia.aWeekAgo(), DT.tibia.today());
+      if (result == null) return ApiResponse.noContent();
       _recordAddMissingRank(result);
       if (result.list.isEmpty) return ApiResponse.noContent();
       await _saveExpGainPeriod('7days', DT.tibia.yesterday(), result);
@@ -247,7 +252,8 @@ class ETL implements IETL {
     }
 
     try {
-      Record result = await _getExpGainRange(DT.tibia.aMonthAgo(), DT.tibia.today());
+      Record? result = await _getExpGainRange(DT.tibia.aMonthAgo(), DT.tibia.today());
+      if (result == null) return ApiResponse.noContent();
       _recordAddMissingRank(result);
       if (result.list.isEmpty) return ApiResponse.noContent();
       await _saveExpGainPeriod('30days', DT.tibia.yesterday(), result);
@@ -264,7 +270,8 @@ class ETL implements IETL {
     }
 
     try {
-      Record result = await _getExpGainRange(DT.tibia.aYearAgo(), DT.tibia.today());
+      Record? result = await _getExpGainRange(DT.tibia.aYearAgo(), DT.tibia.today());
+      if (result == null) return ApiResponse.noContent();
       _recordAddMissingRank(result);
       if (result.list.isEmpty) return ApiResponse.noContent();
       await _saveExpGainPeriod('365days', DT.tibia.yesterday(), result);
@@ -321,7 +328,9 @@ class ETL implements IETL {
       int finalDeleted = 0;
       bool didFinal = false;
       if (hasYesterday && todayBaseline != null) {
-        Record yesterday = await _getWhere('exp-record', yesterdayDate);
+        // _getWhere is nullable since the backfill change; the _exists
+        // check above guarantees the row, so assert non-null here.
+        Record yesterday = (await _getWhere('exp-record', yesterdayDate))!;
         List<Map<String, dynamic>> events = _getEvents(yesterday, todayBaseline, yesterdayDate);
         events.addAll(await _getBoundaryDeaths(yesterday, todayBaseline, yesterdayDate));
         finalCount = events.length;
@@ -570,8 +579,8 @@ class ETL implements IETL {
         return <String, dynamic>{'date': date, 'events': 0, 'skipped': 'missing exp-record snapshot for $missing'};
       }
 
-      Record previous = await _getWhere('exp-record', date);
-      Record current = await _getWhere('exp-record', nextDate);
+      Record previous = (await _getWhere('exp-record', date))!;
+      Record current = (await _getWhere('exp-record', nextDate))!;
       List<Map<String, dynamic>> events = _getEvents(previous, current, date);
       if (includeBoundaryDeaths) {
         events.addAll(await _getBoundaryDeaths(previous, current, date));
@@ -968,17 +977,55 @@ class ETL implements IETL {
     return true;
   }
 
-  Future<Record> _getExpGainRange(String startDate, String endDate) async {
-    Record start = await _getWhere('exp-record', startDate);
-    Record end = await _getWhere('exp-record', endDate);
+  Future<Record?> _getExpGainRange(String startDate, String endDate) async {
+    Record? start = await _getExpRecord(startDate);
+    if (start == null) return null;
+    Record? end = await _getExpRecord(endDate);
+    if (end == null) return null;
     Record result = Record(list: <HighscoresEntry>[]);
     result.list.addAll(_getExpDiff(start, end));
     result.list.sort((HighscoresEntry a, HighscoresEntry b) => (b.value ?? 0).compareTo(a.value ?? 0));
     return result;
   }
 
-  Future<Record> _getWhere(String table, String date) async {
-    dynamic response = await databaseClient.from(table).select().eq('date', date).single();
+  // Returns the exp-record snapshot for [date], backfilling when the exact
+  // snapshot is missing instead of failing every exp-gain endpoint:
+  // - today's snapshot is regenerated from the source data (the TibiaData
+  //   highscores, the same data the daily /exprecord job stores) and saved,
+  //   so a failed daily job heals itself on the next exp-gain call;
+  // - a missing past snapshot cannot be regenerated (the API only serves
+  //   current values), so the nearest available snapshot on or before
+  //   [date] is used;
+  // - when neither is possible, null is returned and callers degrade to a
+  //   "No Content" response.
+  Future<Record?> _getExpRecord(String date) async {
+    Record? record = await _getWhere('exp-record', date);
+    if (record != null) return record;
+
+    if (date == DT.tibia.today()) {
+      try {
+        Record current = await _loadCurrentExp();
+        if (current.list.isEmpty) return null;
+        await _saveCurrentExp(current, 'exp-record', 'insert');
+        return current;
+      } catch (_) {
+        return null;
+      }
+    }
+
+    List<dynamic> rows = await databaseClient
+        .from('exp-record')
+        .select()
+        .lte('date', date)
+        .order('date', ascending: false)
+        .limit(1);
+    if (rows.isEmpty) return null;
+    return Record.fromJson(rows.first['data']);
+  }
+
+  Future<Record?> _getWhere(String table, String date) async {
+    dynamic response = await databaseClient.from(table).select().eq('date', date).maybeSingle();
+    if (response == null) return null;
     return Record.fromJson(response['data']);
   }
 
