@@ -323,7 +323,9 @@ class ETL implements IETL {
       if (hasYesterday && todayBaseline != null) {
         Record yesterday = await _getWhere('exp-record', yesterdayDate);
         List<Map<String, dynamic>> events = _getEvents(yesterday, todayBaseline, yesterdayDate);
-        events.addAll(await _getBoundaryDeaths(yesterday, todayBaseline, yesterdayDate));
+        ({List<Map<String, dynamic>> events, Set<String> unresolved}) boundary =
+            await _getBoundaryDeaths(yesterday, todayBaseline, yesterdayDate);
+        events.addAll(boundary.events);
         finalCount = events.length;
         print('ETL events final: $finalCount event(s) for $yesterdayDate');
         // Single batch upsert on the (character, date, type, death_time) unique key
@@ -342,7 +344,7 @@ class ETL implements IETL {
               "today's snapshot looks partial (${_disappearedCount(yesterday, todayBaseline)} disappeared, "
               '${yesterday.list.length} -> ${todayBaseline.list.length} characters)');
         } else {
-          finalDeleted = await _reconcileEvents(yesterdayDate, events);
+          finalDeleted = await _reconcileEvents(yesterdayDate, events, protectedCharacters: boundary.unresolved);
         }
         didFinal = true;
       } else {
@@ -403,13 +405,15 @@ class ETL implements IETL {
         return (events: 0, deleted: 0, ran: false);
       }
       List<Map<String, dynamic>> events = _getEvents(baseline, current, todayDate);
-      events.addAll(await _getBoundaryDeaths(baseline, current, todayDate));
+      ({List<Map<String, dynamic>> events, Set<String> unresolved}) boundary =
+          await _getBoundaryDeaths(baseline, current, todayDate);
+      events.addAll(boundary.events);
       print('ETL events provisional: ${events.length} event(s) for $todayDate '
           '(current-exp timestamp "${response['timestamp']}")');
       if (events.isNotEmpty) {
         await databaseClient.from('character-events').upsert(await _withoutExpandedDeaths(events), onConflict: 'character,date,type,death_time');
       }
-      int deleted = await _reconcileEvents(todayDate, events);
+      int deleted = await _reconcileEvents(todayDate, events, protectedCharacters: boundary.unresolved);
       return (events: events.length, deleted: deleted, ran: true);
     } catch (e) {
       print('ETL events intraday failed: $e');
@@ -423,7 +427,19 @@ class ETL implements IETL {
   // never touched. A mass orphan count means something is wrong with the
   // diff rather than that dozens of provisional events all reverted, so
   // reconciliation is skipped instead of mass-deleting.
-  Future<int> _reconcileEvents(String date, List<Map<String, dynamic>> events) async {
+  //
+  // [protectedCharacters] are disappeared characters whose boundary-death
+  // lookup failed transiently this run (issue #34): their regression+death
+  // rows are absent from [events] only because the lookup could not
+  // confirm them, not because the events reverted, so those rows are
+  // kept until a later run resolves the character one way or the other.
+  // Only the boundary pair (regression/death) is protected; any other row
+  // type for the character still reconciles as before.
+  Future<int> _reconcileEvents(
+    String date,
+    List<Map<String, dynamic>> events, {
+    Set<String> protectedCharacters = const <String>{},
+  }) async {
     List<dynamic> rows = await databaseClient.from('character-events').select().eq('date', date);
     Set<String> keep = <String>{
       for (final Map<String, dynamic> event in events) '${event['character']}|${event['type']}',
@@ -431,6 +447,8 @@ class ETL implements IETL {
     List<dynamic> orphans = rows
         .where((dynamic row) =>
             !keep.contains('${row['character']}|${row['type']}') &&
+            !(protectedCharacters.contains(row['character']) &&
+                (row['type'] == 'regression' || row['type'] == 'death')) &&
             // Death rows are never reconciled away: a detected death
             // stays even if exp/level recovered past the baseline
             // before enrichment confirmed it. Enrichment replaces the
@@ -438,6 +456,11 @@ class ETL implements IETL {
             // placeholder is kept rather than risk losing the death.
             row['type'] != 'death')
         .toList();
+    if (protectedCharacters.isNotEmpty) {
+      print('ETL events reconcile $date: keeping regression/death rows for '
+          '${protectedCharacters.length} character(s) with unresolved boundary lookup: '
+          '${protectedCharacters.join(', ')}');
+    }
     if (orphans.isEmpty) return 0;
     const int maxReconcileDeletes = 50;
     if (orphans.length > maxReconcileDeletes) {
@@ -574,7 +597,10 @@ class ETL implements IETL {
       Record current = await _getWhere('exp-record', nextDate);
       List<Map<String, dynamic>> events = _getEvents(previous, current, date);
       if (includeBoundaryDeaths) {
-        events.addAll(await _getBoundaryDeaths(previous, current, date));
+        // Backfill upserts only and never reconciles, so unresolved
+        // boundary lookups need no protection here: existing rows are
+        // left untouched either way.
+        events.addAll((await _getBoundaryDeaths(previous, current, date)).events);
       }
       if (events.isNotEmpty) {
         await databaseClient.from('character-events').upsert(await _withoutExpandedDeaths(events), onConflict: 'character,date,type,death_time');
@@ -823,8 +849,19 @@ class ETL implements IETL {
   // Disappearance alone proves nothing: leaving Rookgaard via the Oracle
   // also removes a character from the snapshot. Failures are non-fatal:
   // the character is logged and skipped, never losing the whole run.
-  Future<List<Map<String, dynamic>>> _getBoundaryDeaths(Record yesterday, Record today, String date) async {
+  //
+  // A character whose lookup fails (transient upstream error or
+  // unexpected response shape) is reported in `unresolved`, NOT treated
+  // as "confirmed not a boundary death" (issue #34): callers pass those
+  // names to _reconcileEvents so an existing regression+death pair is
+  // not deleted just because this run could not re-confirm it. Only a
+  // successful lookup that shows the character left Rookgaard or did not
+  // lose a level resolves the character as a non-event, letting
+  // reconciliation remove flicker as before.
+  Future<({List<Map<String, dynamic>> events, Set<String> unresolved})> _getBoundaryDeaths(
+      Record yesterday, Record today, String date) async {
     List<Map<String, dynamic>> events = <Map<String, dynamic>>[];
+    Set<String> unresolved = <String>{};
     Set<String?> todayNames = today.list.map((HighscoresEntry e) => e.name).toSet();
     List<HighscoresEntry> disappeared = yesterday.list
         .where((HighscoresEntry y) =>
@@ -839,18 +876,30 @@ class ETL implements IETL {
     if (disappeared.length > maxBoundaryChecks) {
       print('Skipping boundary death check: ${disappeared.length} characters disappeared '
           '(over $maxBoundaryChecks), today\'s snapshot is likely partial');
-      return events;
+      // None of these were resolved either way, so protect any existing
+      // boundary rows for them from reconciliation as well.
+      unresolved.addAll(disappeared.map((HighscoresEntry y) => y.name!));
+      return (events: events, unresolved: unresolved);
     }
 
     for (final HighscoresEntry y in disappeared) {
       Map<String, dynamic>? data = await _getCharacterData(y.name!);
-      if (data == null) continue;
+      if (data == null) {
+        unresolved.add(y.name!);
+        continue;
+      }
 
       String vocation = (data['vocation'] as String? ?? '').toLowerCase();
       String residence = (data['residence'] as String? ?? '').toLowerCase();
       int? level = (data['level'] as num?)?.toInt();
       bool stillOnRookgaard = residence == 'rookgaard' && (vocation.isEmpty || vocation == 'none');
-      if (!stillOnRookgaard || level == null || level >= y.level!) continue;
+      if (level == null) {
+        // Lookup succeeded but carries no usable level: unresolved, same
+        // as a failed lookup, so existing rows stay protected.
+        unresolved.add(y.name!);
+        continue;
+      }
+      if (!stillOnRookgaard || level >= y.level!) continue;
 
       // Regression first, then its death: both rows share date and
       // exp_after, and the API orders regression before death on that
@@ -872,7 +921,7 @@ class ETL implements IETL {
         });
       }
     }
-    return events;
+    return (events: events, unresolved: unresolved);
   }
 
   // Total experience required to reach [level] in Tibia:
