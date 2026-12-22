@@ -23,5 +23,6 @@ void main() {
     expect(dueJobs(DateTime.utc(2026, 12, 16, 13, 0)),
         isNot(contains('rookmaster')));
     expect(dueJobs(DateTime.utc(2026, 12, 16, 10, 2)), contains('rookmaster'));
+    expect(dueJobs(DateTime.utc(2026, 12, 16, 10, 12)), contains('calendar'));
   });
 }

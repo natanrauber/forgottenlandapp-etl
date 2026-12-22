@@ -8,6 +8,8 @@ import 'package:shelf/shelf.dart';
 import 'package:shelf_router/shelf_router.dart';
 import 'package:universal_html/controller.dart';
 
+import 'event_calendar.dart';
+
 abstract class IETL {
   Future<Response> expRecord(Request request);
   Future<Response> currentExp(Request request);
@@ -22,6 +24,7 @@ abstract class IETL {
   Future<Response> registerOnlinePlayers(Request request);
   Future<Response> rookmaster(Request request);
   Future<Response> bazaar(Request request);
+  Future<Response> calendar(Request request);
   Future<Response> calcSkillPoints(Request request);
 }
 
@@ -1451,6 +1454,76 @@ class ETL implements IETL {
       print('ETL bazaar failed, keeping previous cache: $e');
       return ApiResponse.error(e);
     }
+  }
+
+
+  @override
+  Future<Response> calendar(Request request) async {
+    try {
+      final List<Map<String, dynamic>> events = await _scrapeCalendar();
+      final Map<String, dynamic> data = <String, dynamic>{
+        'events': events,
+        'source': 'https://www.tibia.com/news/?subtopic=eventcalendar',
+        'updated_at': DateTime.now().toUtc().toIso8601String(),
+      };
+      await databaseClient.from('event-calendar').upsert(<String, dynamic>{
+        'id': 'All',
+        'data': data,
+        'timestamp': DT.germany.timeStamp(),
+      }, onConflict: 'id');
+      print('ETL calendar: cached ${events.length} events');
+      return ApiResponse.success();
+    } catch (e) {
+      // Keep the previous cache row: API serves it stale instead of
+      // scraping Tibia.com per request (intermittent security block).
+      print('ETL calendar failed, keeping previous cache: $e');
+      return ApiResponse.error(e);
+    }
+  }
+
+  /// Official Tibia.com event calendar, previous/current/next Tibia
+  /// month merged so periods crossing month/year boundaries keep
+  /// their real start/end. TibiaData has no calendar endpoint.
+  Future<List<Map<String, dynamic>>> _scrapeCalendar() async {
+    final DateTime tibiaNow = DT.tibia.now();
+    final List<List<Map<String, dynamic>>> pages =
+        <List<Map<String, dynamic>>>[];
+    for (final int offset in <int>[-1, 0, 1]) {
+      final DateTime month =
+          DateTime.utc(tibiaNow.year, tibiaNow.month + offset);
+      final WindowController controller = WindowController();
+      int? statusCode;
+      await controller.openHttp(
+        method: 'GET',
+        uri: Uri.parse(
+          'https://www.tibia.com/news/?subtopic=eventcalendar'
+          '&calendarmonth=${month.month}&calendaryear=${month.year}',
+        ),
+        onRequest: (HttpClientRequest request) {
+          request.headers.set(
+            HttpHeaders.userAgentHeader,
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+            '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+          );
+          request.headers.set(HttpHeaders.acceptLanguageHeader, 'en-US,en;q=0.9');
+        },
+        onResponse: (HttpClientResponse response) {
+          statusCode = response.statusCode;
+        },
+      );
+      if (statusCode != HttpStatus.ok) {
+        throw HttpException(
+          'Tibia.com event calendar ${month.year}-${month.month} '
+          'returned HTTP $statusCode',
+        );
+      }
+      final List<Map<String, dynamic>> page =
+          parseEventCalendar(controller.window.document);
+      print('calendar scrape ${month.year}-${month.month}: '
+          'HTTP $statusCode, ${page.length} events');
+      pages.add(page);
+    }
+    return mergeEventCalendars(pages);
   }
 
   Future<Bazaar> _scrapeBazaar() async {
