@@ -36,10 +36,12 @@ class ETL implements IETL {
   final IDatabaseClient databaseClient;
   final IHttpClient httpClient;
 
-  // Wall-clock 5-minute bucket of the last online-time credit, carried from
-  // _getOnlineTimeToday to _saveOnlineTimeToday so it can be persisted in
-  // the stored row. See _getOnlineTimeToday.
+  // Wall-clock 5-minute bucket and epoch-second timestamp of the last
+  // online-time credit, carried from _getOnlineTimeToday to
+  // _saveOnlineTimeToday so they can be persisted in the stored row.
+  // See _getOnlineTimeToday.
   int? _onlineCreditBucket;
+  int? _onlineLastCreditAt;
 
   @override
   Future<Response> expRecord(Request request) async {
@@ -1120,6 +1122,7 @@ class ETL implements IETL {
   Future<dynamic> _saveOnlineTimeToday(Online online) async {
     Map<String, dynamic> data = online.toJson();
     if (_onlineCreditBucket != null) data['last_credit_bucket'] = _onlineCreditBucket;
+    if (_onlineLastCreditAt != null) data['last_credit_at'] = _onlineLastCreditAt;
     Map<String, dynamic> values = <String, dynamic>{
       'date': DT.tibia.today(),
       'data': data,
@@ -1137,24 +1140,36 @@ class ETL implements IETL {
     List<dynamic> response = await databaseClient.from('onlinetime').select().eq('date', DT.tibia.today());
     Online result;
 
-    // Credit 5 minutes at most once per wall-clock 5-minute bucket. The
+    // Credit 5 minutes at most once per ~5 minutes of elapsed time. The
     // online job is scheduled every 5 minutes, but duplicate scheduler
     // instances / manual triggers poll more often, and crediting a flat
     // 5 minutes per poll inflated online times roughly in proportion to
     // the extra polls (observed +25 minutes credited in 11 real minutes).
-    // The bucket of the last credit is persisted in the stored row; a
-    // repeat poll inside the same bucket credits nothing. (redeploy) Concurrent
+    // The timestamp of the last credit is persisted in the stored row; a
+    // poll less than 4 minutes after it credits nothing. Keying on elapsed
+    // time instead of the wall-clock 5-minute bucket also stops duplicate
+    // polls straddling a bucket boundary (e.g. 10:04:50 and 10:05:10) from
+    // both crediting, and legitimate polls jittering into the same bucket
+    // from losing a credit. Rows written before last_credit_at existed
+    // fall back to the bucket comparison for one poll. Concurrent
     // duplicate polls read the same stored row, so the last write wins
     // with a single credit either way.
     final DateTime tibiaBucketNow = DT.tibia.now();
     final int bucket = tibiaBucketNow.hour * 12 + tibiaBucketNow.minute ~/ 5;
     _onlineCreditBucket = bucket;
+    final int nowEpochSeconds = DateTime.now().millisecondsSinceEpoch ~/ 1000;
 
     if (response.isEmpty) {
+      _onlineLastCreditAt = nowEpochSeconds;
       result = Online(list: onlineNow.list);
     } else {
       Map<String, dynamic> stored = response.first['data'] as Map<String, dynamic>;
-      final int credit = stored['last_credit_bucket'] == bucket ? 0 : 5;
+      final Object? lastCreditAt = stored['last_credit_at'];
+      final bool creditDue = lastCreditAt is int
+          ? nowEpochSeconds - lastCreditAt >= 4 * 60
+          : stored['last_credit_bucket'] != bucket;
+      final int credit = creditDue ? 5 : 0;
+      _onlineLastCreditAt = creditDue ? nowEpochSeconds : (lastCreditAt is int ? lastCreditAt : null);
       result = Online.fromJson(stored);
       for (OnlineEntry now in onlineNow.list) {
         if (result.list.any((OnlineEntry e) => e.name == now.name)) {
