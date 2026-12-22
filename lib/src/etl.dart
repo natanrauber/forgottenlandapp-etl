@@ -43,8 +43,81 @@ class ETL implements IETL {
 
   @override
   Future<Response> expRecord(Request request) async {
-    if (await _exists('exp-record', <String, Object>{'date': DT.tibia.today()})) return ApiResponse.accepted();
-    return _getCurrentExp('exp-record', 'insert');
+    try {
+      String today = DT.tibia.today();
+      List<dynamic> rows = await databaseClient.from('exp-record').select().match(<String, Object>{'date': today});
+      if (rows.isEmpty) return _getCurrentExp('exp-record', 'insert');
+
+      // A snapshot saved with worlds skipped is still stored (one world
+      // missing is preferable to losing the whole snapshot), but it is no
+      // longer treated as complete: the skipped worlds are recorded in
+      // the snapshot itself (see _snapshotData), and this endpoint --
+      // called hourly by the crons -- retries only those worlds and
+      // merges them in, instead of replying 'Accepted' for the rest of
+      // the day. Snapshots saved before the marker existed carry no
+      // skipped_worlds and are treated as complete, as before.
+      List<String> skipped = _skippedWorlds(rows.first);
+      if (skipped.isEmpty) return ApiResponse.accepted();
+      return await _repairExpRecord(today, rows.first, skipped);
+    } catch (e) {
+      print('ETL expRecord failed: $e');
+      return ApiResponse.error(e);
+    }
+  }
+
+  // World names recorded as skipped in a stored snapshot row, or empty
+  // when the snapshot is complete (or predates the marker).
+  List<String> _skippedWorlds(dynamic row) {
+    dynamic data = row is Map ? row['data'] : null;
+    dynamic skipped = data is Map ? data['skipped_worlds'] : null;
+    if (skipped is! List) return <String>[];
+    return <String>[for (dynamic e in skipped) if (e is String) e];
+  }
+
+  // Retries only the worlds skipped when today's exp-record snapshot was
+  // saved and merges their entries into the stored snapshot. The stored
+  // entries keep their server-save baseline values; only the repaired
+  // worlds' entries are as of the repair time, which understates those
+  // characters' exp gain for the day but is strictly better than the
+  // world being absent from every diff. Loading only the skipped worlds
+  // (usually one) keeps the repair far below the request time limit and
+  // off the parallel-batch load path used for the full snapshot. The
+  // row's timestamp column is left untouched: it still marks when the
+  // baseline was taken. Worlds that fail again stay in skipped_worlds,
+  // so the next hourly call retries them.
+  Future<Response> _repairExpRecord(String date, dynamic row, List<String> skipped) async {
+    print('ETL expRecord: snapshot for $date is partial (skipped worlds: ${skipped.join(', ')}); '
+        'retrying only those worlds');
+    ({Record record, List<String> skippedWorlds}) loaded =
+        await _loadWorldsExp(<World>[for (String name in skipped) World(name: name)]);
+
+    if (loaded.skippedWorlds.length >= skipped.length) {
+      print('ETL expRecord: repair for $date recovered no world '
+          '(still skipped: ${loaded.skippedWorlds.join(', ')}); keeping the partial snapshot');
+      return ApiResponse.accepted();
+    }
+    if (row is! Map || row['data'] is! Map<String, dynamic>) {
+      throw Exception('Stored exp-record snapshot for $date has no readable data');
+    }
+
+    Record stored = Record.fromJson(row['data'] as Map<String, dynamic>);
+    Set<String?> storedNames = stored.list.map((HighscoresEntry e) => e.name).toSet();
+    int added = 0;
+    for (HighscoresEntry entry in loaded.record.list) {
+      if (storedNames.add(entry.name)) {
+        stored.list.add(entry);
+        added++;
+      }
+    }
+    stored.list.sort((HighscoresEntry a, HighscoresEntry b) => (b.value ?? 0).compareTo(a.value ?? 0));
+
+    await databaseClient
+        .from('exp-record')
+        .update(<String, dynamic>{'data': _snapshotData(stored, loaded.skippedWorlds)})
+        .match(<String, Object>{'date': date});
+    print('ETL expRecord: repaired snapshot for $date, merged $added character(s); '
+        'still skipped: ${loaded.skippedWorlds.isEmpty ? 'none' : loaded.skippedWorlds.join(', ')}');
+    return ApiResponse.success();
   }
 
   @override
@@ -52,9 +125,13 @@ class ETL implements IETL {
 
   Future<Response> _getCurrentExp(String table, String operation) async {
     try {
-      Record record = await _loadCurrentExp();
-      if (record.list.isEmpty) return ApiResponse.noContent();
-      await _saveCurrentExp(record, table, operation);
+      ({Record record, List<String> skippedWorlds}) loaded = await _loadCurrentExp();
+      if (loaded.record.list.isEmpty) return ApiResponse.noContent();
+      if (loaded.skippedWorlds.isNotEmpty) {
+        print('ETL _getCurrentExp($table, $operation): saving partial snapshot, '
+            'skipped worlds: ${loaded.skippedWorlds.join(', ')}');
+      }
+      await _saveCurrentExp(loaded.record, table, operation, skippedWorlds: loaded.skippedWorlds);
       return ApiResponse.success();
     } catch (e) {
       print('ETL _getCurrentExp($table, $operation) failed: $e');
@@ -62,8 +139,16 @@ class ETL implements IETL {
     }
   }
 
-  Future<Record> _loadCurrentExp() async {
+  Future<({Record record, List<String> skippedWorlds})> _loadCurrentExp() async {
     List<World> worlds = await _getWorlds();
+    return _loadWorldsExp(worlds);
+  }
+
+  // Loads the level-30+ experience entries for [worlds], returning the
+  // names of the worlds that could not be loaded even after the
+  // sequential retry, so callers can record/repair a partial snapshot
+  // instead of silently storing it as complete.
+  Future<({Record record, List<String> skippedWorlds})> _loadWorldsExp(List<World> worlds) async {
     Record currentExp = Record(list: <HighscoresEntry>[]);
     List<World> failed = <World>[];
 
@@ -87,6 +172,7 @@ class ETL implements IETL {
     // own. A world that still fails is skipped: one world missing from the
     // snapshot is preferable to losing the whole snapshot (and every
     // exp-gain endpoint with it).
+    List<String> skippedWorlds = <String>[];
     for (World world in failed) {
       print('Retrying world ${world.name} sequentially after parallel load failure');
       try {
@@ -94,11 +180,12 @@ class ETL implements IETL {
         currentExp.list.addAll(entries);
       } catch (e) {
         print('Skipping world ${world.name} after sequential retry failure: $e');
+        if (world.name != null) skippedWorlds.add(world.name!);
       }
     }
 
     currentExp.list.sort((HighscoresEntry a, HighscoresEntry b) => (b.value ?? 0).compareTo(a.value ?? 0));
-    return currentExp;
+    return (record: currentExp, skippedWorlds: skippedWorlds);
   }
 
   Future<List<HighscoresEntry>?> _tryLoadWorldExp(World world, List<World> failed) async {
@@ -166,10 +253,29 @@ class ETL implements IETL {
     return worlds;
   }
 
-  Future<dynamic> _saveCurrentExp(Record record, String table, String operation) async {
+  // Snapshot JSON as stored in the exp-record/current-exp data column.
+  // When worlds were skipped while loading, their names ride along as
+  // skipped_worlds: there is no completeness column (and no migrations),
+  // and every consumer parses the data with Record.fromJson, which reads
+  // only highscore_list and ignores unknown keys, so the marker is
+  // invisible to the API, the client and the events diff. Its presence
+  // is what lets expRecord tell a partial snapshot from a complete one
+  // and repair it later the same day.
+  Map<String, dynamic> _snapshotData(Record record, List<String> skippedWorlds) {
+    Map<String, dynamic> data = record.toJson();
+    if (skippedWorlds.isNotEmpty) data['skipped_worlds'] = skippedWorlds;
+    return data;
+  }
+
+  Future<dynamic> _saveCurrentExp(
+    Record record,
+    String table,
+    String operation, {
+    List<String> skippedWorlds = const <String>[],
+  }) async {
     if (operation == 'update') {
       Map<String, dynamic> values = <String, dynamic>{
-        'data': record.toJson(),
+        'data': _snapshotData(record, skippedWorlds),
         'timestamp': DT.germany.timeStamp(),
       };
       return databaseClient.from(table).update(values).match(<String, Object>{'world': 'All'});
@@ -177,7 +283,7 @@ class ETL implements IETL {
     Map<String, dynamic> values = <String, dynamic>{
       'date': DT.tibia.today(),
       'world': 'All',
-      'data': record.toJson(),
+      'data': _snapshotData(record, skippedWorlds),
       'timestamp': DT.germany.timeStamp(),
     };
     return databaseClient.from(table).insert(values);
