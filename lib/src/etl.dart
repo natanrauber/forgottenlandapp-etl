@@ -307,7 +307,8 @@ class ETL implements IETL {
   // removes yesterday's provisional level orphans the same way.
   // Reconciliation is skipped when the
   // newer snapshot looks partial (worlds skipped while loading), so a
-  // partial snapshot never mass-deletes rows.
+  // partial snapshot never deletes rows -- including a small skipped
+  // world under the disappearance thresholds (issue #35).
   @override
   Future<Response> events(Request request) async {
     try {
@@ -340,7 +341,8 @@ class ETL implements IETL {
         if (_isPartialSnapshot(yesterday, todayBaseline)) {
           print('ETL events final: skipping reconciliation for $yesterdayDate, '
               "today's snapshot looks partial (${_disappearedCount(yesterday, todayBaseline)} disappeared, "
-              '${yesterday.list.length} -> ${todayBaseline.list.length} characters)');
+              '${yesterday.list.length} -> ${todayBaseline.list.length} characters, '
+              'missing worlds: ${_missingWorlds(yesterday, todayBaseline).join(', ')})');
         } else {
           finalDeleted = await _reconcileEvents(yesterdayDate, events);
         }
@@ -398,7 +400,8 @@ class ETL implements IETL {
       if (_isPartialSnapshot(baseline, current)) {
         print('ETL events intraday skipped: current-exp looks partial '
             '(${_disappearedCount(baseline, current)} disappeared, '
-            '${baseline.list.length} -> ${current.list.length} characters); '
+            '${baseline.list.length} -> ${current.list.length} characters, '
+            'missing worlds: ${_missingWorlds(baseline, current).join(', ')}); '
             'not upserting or reconciling this hour');
         return (events: 0, deleted: 0, ran: false);
       }
@@ -472,8 +475,34 @@ class ETL implements IETL {
     return before.list.where((HighscoresEntry e) => e.name != null && !afterNames.contains(e.name)).length;
   }
 
+  // Worlds with level-30+ characters in [before] but none at all in
+  // [after]. _loadWorldExp is all-or-nothing per world (a failed page
+  // throws and the whole world is skipped), so a world vanishing
+  // entirely is the signature of a skipped world while loading the
+  // newer snapshot -- however small that world is. The 50/10%
+  // thresholds alone miss a small world (issue #35): its characters
+  // produce no computed events, reconciliation then deleted their
+  // already-correct rows as orphans, and yesterday is never recomputed
+  // after the next server save, so the loss was permanent. A world
+  // legitimately emptying of level-30+ characters in one window also
+  // lands here; that only skips reconciliation (final) or the hour
+  // (intraday) until the next baseline no longer contains the world,
+  // which is the safe direction next to deleting correct rows.
+  Set<String> _missingWorlds(Record before, Record after) {
+    Set<String> afterWorlds = <String>{
+      for (final HighscoresEntry e in after.list)
+        if (e.world?.name != null) e.world!.name!,
+    };
+    return <String>{
+      for (final HighscoresEntry e in before.list)
+        if (e.world?.name != null && !afterWorlds.contains(e.world!.name)) e.world!.name!,
+    };
+  }
+
   bool _isPartialSnapshot(Record before, Record after) =>
-      _disappearedCount(before, after) > 50 || after.list.length < before.list.length * 0.9;
+      _missingWorlds(before, after).isNotEmpty ||
+      _disappearedCount(before, after) > 50 ||
+      after.list.length < before.list.length * 0.9;
 
   // Tibia date of a DT.germany.timeStamp() value ("Dec 13 2026, 06:50:00
   // CET"): Germany wall time is Tibia time plus 10 hours, so subtract 10
