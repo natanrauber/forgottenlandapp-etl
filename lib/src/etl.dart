@@ -180,7 +180,11 @@ class ETL implements IETL {
       'data': record.toJson(),
       'timestamp': DT.germany.timeStamp(),
     };
-    return databaseClient.from(table).insert(values);
+    // Upsert on the unique date key instead of a plain insert: the
+    // _exists check in expRecord/rookmaster runs before minutes of
+    // loading, so duplicate scheduler firing could pass it twice and
+    // insert duplicate rows for the same day. Last write wins.
+    return databaseClient.from(table).upsert(values, onConflict: 'date');
   }
 
   @override
@@ -1025,7 +1029,10 @@ class ETL implements IETL {
     };
     if (deleteOlder) await databaseClient.from(table).delete().neq('date', date);
     if (canUpdate) return databaseClient.from(table).upsert(values);
-    return databaseClient.from(table).insert(values);
+    // Upsert on the unique date key: duplicate firing can pass the
+    // caller's _exists check twice; a plain insert would then write
+    // duplicate rows for the same day (or fail on the unique key).
+    return databaseClient.from(table).upsert(values, onConflict: 'date');
   }
 
   Future<void> _saveExpGainPeriod(String period, String date, Record data) async {
@@ -1035,8 +1042,10 @@ class ETL implements IETL {
       'data': data.toJson(),
       'timestamp': DT.germany.timeStamp(),
     };
-    await databaseClient.from('exp-gain-period').delete().eq('period', period).neq('date', date);
-    return databaseClient.from('exp-gain-period').insert(values);
+    // Upsert on the unique period key (one row per period, as the old
+    // delete-then-insert maintained) so duplicate firing updates the
+    // row in place instead of racing delete+insert into duplicates.
+    return databaseClient.from('exp-gain-period').upsert(values, onConflict: 'period');
   }
 
   Future<bool> _exists(String table, Map<String, Object> query) async {
@@ -1193,7 +1202,9 @@ class ETL implements IETL {
       'data': onlineTime.toJson(),
       'timestamp': DT.germany.timeStamp(),
     };
-    await databaseClient.from(table).insert(values);
+    // Upsert on the unique date key so duplicate firing cannot insert
+    // duplicate rows for the same day; older dates are still pruned.
+    await databaseClient.from(table).upsert(values, onConflict: 'date');
     await databaseClient.from(table).delete().neq('date', DT.tibia.yesterday());
   }
 
