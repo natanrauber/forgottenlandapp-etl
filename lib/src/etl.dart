@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:math';
 
@@ -62,7 +63,13 @@ class ETL implements IETL {
     }
   }
 
+  // Total time budget for loading a snapshot, well under the platform's
+  // ~270s request limit, leaving room to save the (possibly partial)
+  // snapshot afterwards. See the sequential retry below.
+  static const Duration _loadCurrentExpBudget = Duration(seconds: 180);
+
   Future<Record> _loadCurrentExp() async {
+    Stopwatch stopwatch = Stopwatch()..start();
     List<World> worlds = await _getWorlds();
     Record currentExp = Record(list: <HighscoresEntry>[]);
     List<World> failed = <World>[];
@@ -87,11 +94,35 @@ class ETL implements IETL {
     // own. A world that still fails is skipped: one world missing from the
     // snapshot is preferable to losing the whole snapshot (and every
     // exp-gain endpoint with it).
-    for (World world in failed) {
-      print('Retrying world ${world.name} sequentially after parallel load failure');
+    //
+    // The retry is bounded by _loadCurrentExpBudget (issue #21): each
+    // world paginates with up to 6 attempts per page, so retrying many
+    // failed worlds one by one had no time bound and could push the
+    // whole request past the platform's ~270s limit, losing the entire
+    // snapshot instead of just the worlds that did not fit. Worlds that
+    // cannot start -- or cannot finish -- within the remaining budget
+    // are skipped and the partial snapshot is saved. A timed-out load
+    // may keep running in the background, but _loadWorldExp only fetches
+    // (no writes), and its result is discarded, so nothing is
+    // double-counted.
+    for (int i = 0; i < failed.length; i++) {
+      World world = failed[i];
+      Duration remaining = _loadCurrentExpBudget - stopwatch.elapsed;
+      if (remaining <= Duration.zero) {
+        print('Skipping ${failed.length - i} world(s) '
+            '(${failed.sublist(i).map((World w) => w.name).join(', ')}) '
+            'after parallel load failure: ${_loadCurrentExpBudget.inSeconds}s load budget exhausted '
+            '(${stopwatch.elapsed.inSeconds}s elapsed), saving partial snapshot');
+        break;
+      }
+      print('Retrying world ${world.name} sequentially after parallel load failure '
+          '(${remaining.inSeconds}s of load budget remaining)');
       try {
-        List<HighscoresEntry> entries = await _loadWorldExp(world);
+        List<HighscoresEntry> entries = await _loadWorldExp(world).timeout(remaining);
         currentExp.list.addAll(entries);
+      } on TimeoutException {
+        print('Skipping world ${world.name}: sequential retry did not finish within the '
+            '${_loadCurrentExpBudget.inSeconds}s load budget, saving partial snapshot');
       } catch (e) {
         print('Skipping world ${world.name} after sequential retry failure: $e');
       }
