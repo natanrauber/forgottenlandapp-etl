@@ -8,6 +8,7 @@ import 'package:shelf/shelf.dart';
 import 'package:shelf_router/shelf_router.dart';
 import 'package:universal_html/controller.dart';
 
+import 'egress_cache.dart';
 import 'event_calendar.dart';
 
 abstract class IETL {
@@ -41,8 +42,32 @@ class ETL implements IETL {
   // the stored row. See _getOnlineTimeToday.
   int? _onlineCreditBucket;
 
+  // Egress hardening (single ETL replica assumed, same as the internal
+  // scheduler): write-through in-memory copies of the large `data`
+  // blobs this process itself writes, so hourly/5-minute jobs stop
+  // re-downloading them from Supabase. The database stays the source
+  // of truth -- every cache miss (startup, restart, day rollover)
+  // reads the row back. Record caches are filled only after the write
+  // succeeds; the online-time accumulation is the one exception,
+  // documented in _getOnlineTimeToday. See egress_cache.dart.
+  final OncePerDay _finalEventsGuard = OncePerDay();
+  final OncePerDay _onlinePeriodsGuard = OncePerDay();
+  final DatedCache<Record> _expRecordCache = DatedCache<Record>();
+  ({Record record, String? timestamp})? _currentExpCache;
+  ({String date, Online online, int? bucket})? _onlineTimeCache;
+
+  // Set by _getBoundaryDeaths when a disappeared character could not
+  // be verified, so the final-events guard is not marked done and the
+  // next hourly run retries instead of losing the boundary pair.
+  bool _boundaryCheckFailed = false;
+
+  // Cached Records are copied in and out: exp diffs mutate entry
+  // values in place, and a shared instance would corrupt the cache.
+  Record _copyRecord(Record record) => Record.fromJson(record.toJson());
+
   @override
   Future<Response> expRecord(Request request) async {
+    if (_expRecordCache.get(DT.tibia.today()) != null) return ApiResponse.accepted();
     if (await _exists('exp-record', <String, Object>{'date': DT.tibia.today()})) return ApiResponse.accepted();
     return _getCurrentExp('exp-record', 'insert');
   }
@@ -167,20 +192,55 @@ class ETL implements IETL {
   }
 
   Future<dynamic> _saveCurrentExp(Record record, String table, String operation) async {
+    String timestamp = DT.germany.timeStamp();
     if (operation == 'update') {
       Map<String, dynamic> values = <String, dynamic>{
         'data': record.toJson(),
-        'timestamp': DT.germany.timeStamp(),
+        'timestamp': timestamp,
       };
-      return databaseClient.from(table).update(values).match(<String, Object>{'world': 'All'});
+      dynamic result = await databaseClient.from(table).update(values).match(<String, Object>{'world': 'All'});
+      if (table == 'current-exp') {
+        _currentExpCache = (record: _copyRecord(record), timestamp: timestamp);
+      }
+      return result;
     }
+    String today = DT.tibia.today();
     Map<String, dynamic> values = <String, dynamic>{
-      'date': DT.tibia.today(),
+      'date': today,
       'world': 'All',
       'data': record.toJson(),
-      'timestamp': DT.germany.timeStamp(),
+      'timestamp': timestamp,
     };
-    return databaseClient.from(table).insert(values);
+    dynamic result = await databaseClient.from(table).insert(values);
+    if (table == 'exp-record') {
+      _expRecordCache.put(today, _copyRecord(record), keepFrom: DT.tibia.yesterday());
+    }
+    return result;
+  }
+
+  // exp-record snapshot for [date], from the write-through cache when
+  // present (today's baseline and yesterday's final-diff snapshot are
+  // the hot ones); a miss reads the row (selecting only `data`) and
+  // caches a copy. Callers may mutate the returned Record.
+  Future<Record> _getExpRecord(String date) async {
+    Record? cached = _expRecordCache.get(date);
+    if (cached != null) return _copyRecord(cached);
+    Record record = await _getWhere('exp-record', date);
+    _expRecordCache.put(date, _copyRecord(record), keepFrom: DT.tibia.yesterday());
+    return record;
+  }
+
+  // Latest current-exp snapshot plus its stored timestamp, from the
+  // write-through cache when present; a miss (startup/restart) reads
+  // the row once, selecting only the columns used.
+  Future<({Record record, String? timestamp})> _getCurrentExpCached() async {
+    ({Record record, String? timestamp})? cached = _currentExpCache;
+    if (cached != null) return (record: _copyRecord(cached.record), timestamp: cached.timestamp);
+    dynamic response = await databaseClient.from('current-exp').select('data,timestamp').single();
+    Record record = Record.fromJson(response['data']);
+    String? timestamp = response['timestamp'] is String ? response['timestamp'] as String : null;
+    _currentExpCache = (record: _copyRecord(record), timestamp: timestamp);
+    return (record: record, timestamp: timestamp);
   }
 
   @override
@@ -197,9 +257,8 @@ class ETL implements IETL {
   }
 
   Future<Record> _calcExpGainToday() async {
-    Record start = await _getWhere('exp-record', DT.tibia.today());
-    dynamic response = await databaseClient.from('current-exp').select().single();
-    Record end = Record.fromJson(response['data']);
+    Record start = await _getExpRecord(DT.tibia.today());
+    Record end = (await _getCurrentExpCached()).record;
     Record result = Record(list: <HighscoresEntry>[]);
     result.list.addAll(_getExpDiff(start, end));
     result.list.sort((HighscoresEntry a, HighscoresEntry b) => (b.value ?? 0).compareTo(a.value ?? 0));
@@ -313,15 +372,31 @@ class ETL implements IETL {
     try {
       String yesterdayDate = DT.tibia.yesterday();
       String todayDate = DT.tibia.today();
-      bool hasYesterday = await _exists('exp-record', <String, Object>{'date': yesterdayDate});
-      bool hasToday = await _exists('exp-record', <String, Object>{'date': todayDate});
-      Record? todayBaseline = hasToday ? await _getWhere('exp-record', todayDate) : null;
+      // Final events are computed once per Tibia day: the two snapshots
+      // they diff never change intraday, so the old hourly rerun only
+      // re-downloaded both blobs and re-upserted the same rows. The
+      // guard is in-memory, so a restart reruns the (idempotent) final
+      // diff once. It is only marked done after a non-partial diff
+      // whose boundary-death checks all resolved (see below), so a
+      // partial snapshot or a failed character lookup still retries
+      // on the next hourly run. Intraday provisional events and death
+      // enrichment keep running hourly either way.
+      bool runFinal = _finalEventsGuard.shouldRun(yesterdayDate);
+      bool hasYesterday = runFinal &&
+          (_expRecordCache.get(yesterdayDate) != null ||
+              await _exists('exp-record', <String, Object>{'date': yesterdayDate}));
+      bool hasToday = _expRecordCache.get(todayDate) != null ||
+          await _exists('exp-record', <String, Object>{'date': todayDate});
+      Record? todayBaseline = hasToday ? await _getExpRecord(todayDate) : null;
 
       int finalCount = 0;
       int finalDeleted = 0;
       bool didFinal = false;
-      if (hasYesterday && todayBaseline != null) {
-        Record yesterday = await _getWhere('exp-record', yesterdayDate);
+      if (!runFinal) {
+        print('ETL events final skipped: already computed for $yesterdayDate in this process');
+        didFinal = true;
+      } else if (hasYesterday && todayBaseline != null) {
+        Record yesterday = await _getExpRecord(yesterdayDate);
         List<Map<String, dynamic>> events = _getEvents(yesterday, todayBaseline, yesterdayDate);
         events.addAll(await _getBoundaryDeaths(yesterday, todayBaseline, yesterdayDate));
         finalCount = events.length;
@@ -338,11 +413,19 @@ class ETL implements IETL {
           await databaseClient.from('character-events').upsert(await _withoutExpandedDeaths(events), onConflict: 'character,date,type,death_time');
         }
         if (_isPartialSnapshot(yesterday, todayBaseline)) {
+          // Not marked done: retry next hour in case the snapshot is
+          // repaired, instead of losing reconciliation for the day.
           print('ETL events final: skipping reconciliation for $yesterdayDate, '
               "today's snapshot looks partial (${_disappearedCount(yesterday, todayBaseline)} disappeared, "
               '${yesterday.list.length} -> ${todayBaseline.list.length} characters)');
         } else {
           finalDeleted = await _reconcileEvents(yesterdayDate, events);
+          if (_boundaryCheckFailed) {
+            print('ETL events final: boundary-death check unresolved for $yesterdayDate, '
+                'retrying on the next run instead of marking the day done');
+          } else {
+            _finalEventsGuard.markDone(yesterdayDate);
+          }
         }
         didFinal = true;
       } else {
@@ -383,14 +466,14 @@ class ETL implements IETL {
   // today's baseline would invent events), empty, or partial.
   Future<({int events, int deleted, bool ran})> _runIntradayEvents(Record baseline, String todayDate) async {
     try {
-      dynamic response = await databaseClient.from('current-exp').select().single();
-      String? currentExpDate = _tibiaDateFromGermanyTimestamp(response['timestamp']);
+      ({Record record, String? timestamp}) cached = await _getCurrentExpCached();
+      String? currentExpDate = _tibiaDateFromGermanyTimestamp(cached.timestamp);
       if (currentExpDate != todayDate) {
-        print('ETL events intraday skipped: current-exp timestamp "${response['timestamp']}" '
+        print('ETL events intraday skipped: current-exp timestamp "${cached.timestamp}" '
             'is Tibia date $currentExpDate, not today $todayDate (stale or unparseable)');
         return (events: 0, deleted: 0, ran: false);
       }
-      Record current = Record.fromJson(response['data']);
+      Record current = cached.record;
       if (current.list.isEmpty) {
         print('ETL events intraday skipped: current-exp is empty');
         return (events: 0, deleted: 0, ran: false);
@@ -405,7 +488,7 @@ class ETL implements IETL {
       List<Map<String, dynamic>> events = _getEvents(baseline, current, todayDate);
       events.addAll(await _getBoundaryDeaths(baseline, current, todayDate));
       print('ETL events provisional: ${events.length} event(s) for $todayDate '
-          '(current-exp timestamp "${response['timestamp']}")');
+          '(current-exp timestamp "${cached.timestamp}")');
       if (events.isNotEmpty) {
         await databaseClient.from('character-events').upsert(await _withoutExpandedDeaths(events), onConflict: 'character,date,type,death_time');
       }
@@ -424,7 +507,8 @@ class ETL implements IETL {
   // diff rather than that dozens of provisional events all reverted, so
   // reconciliation is skipped instead of mass-deleting.
   Future<int> _reconcileEvents(String date, List<Map<String, dynamic>> events) async {
-    List<dynamic> rows = await databaseClient.from('character-events').select().eq('date', date);
+    List<dynamic> rows =
+        await databaseClient.from('character-events').select('id,character,type').eq('date', date);
     Set<String> keep = <String>{
       for (final Map<String, dynamic> event in events) '${event['character']}|${event['type']}',
     };
@@ -824,6 +908,7 @@ class ETL implements IETL {
   // also removes a character from the snapshot. Failures are non-fatal:
   // the character is logged and skipped, never losing the whole run.
   Future<List<Map<String, dynamic>>> _getBoundaryDeaths(Record yesterday, Record today, String date) async {
+    _boundaryCheckFailed = false;
     List<Map<String, dynamic>> events = <Map<String, dynamic>>[];
     Set<String?> todayNames = today.list.map((HighscoresEntry e) => e.name).toSet();
     List<HighscoresEntry> disappeared = yesterday.list
@@ -839,12 +924,16 @@ class ETL implements IETL {
     if (disappeared.length > maxBoundaryChecks) {
       print('Skipping boundary death check: ${disappeared.length} characters disappeared '
           '(over $maxBoundaryChecks), today\'s snapshot is likely partial');
+      _boundaryCheckFailed = true;
       return events;
     }
 
     for (final HighscoresEntry y in disappeared) {
       Map<String, dynamic>? data = await _getCharacterData(y.name!);
-      if (data == null) continue;
+      if (data == null) {
+        _boundaryCheckFailed = true;
+        continue;
+      }
 
       String vocation = (data['vocation'] as String? ?? '').toLowerCase();
       String residence = (data['residence'] as String? ?? '').toLowerCase();
@@ -969,8 +1058,8 @@ class ETL implements IETL {
   }
 
   Future<Record> _getExpGainRange(String startDate, String endDate) async {
-    Record start = await _getWhere('exp-record', startDate);
-    Record end = await _getWhere('exp-record', endDate);
+    Record start = await _getExpRecord(startDate);
+    Record end = await _getExpRecord(endDate);
     Record result = Record(list: <HighscoresEntry>[]);
     result.list.addAll(_getExpDiff(start, end));
     result.list.sort((HighscoresEntry a, HighscoresEntry b) => (b.value ?? 0).compareTo(a.value ?? 0));
@@ -978,7 +1067,7 @@ class ETL implements IETL {
   }
 
   Future<Record> _getWhere(String table, String date) async {
-    dynamic response = await databaseClient.from(table).select().eq('date', date).single();
+    dynamic response = await databaseClient.from(table).select('data').eq('date', date).single();
     return Record.fromJson(response['data']);
   }
 
@@ -1056,9 +1145,7 @@ class ETL implements IETL {
 
       await _saveOnlineNow(onlineNow);
       await _saveOnlineTimeToday(await _getOnlineTimeToday(onlineNow));
-      await _saveOnlineTimePeriod('onlinetime-last7days', Duration(days: 7));
-      await _saveOnlineTimePeriod('onlinetime-last30days', Duration(days: 30));
-      await _saveOnlineTimePeriod('onlinetime-last365days', Duration(days: 365));
+      await _saveOnlineTimePeriods();
 
       return ApiResponse.success();
     } catch (e) {
@@ -1134,8 +1221,9 @@ class ETL implements IETL {
     // in more than one world's online list.
     Set<String> seen = <String>{};
     onlineNow.list.removeWhere((OnlineEntry e) => !seen.add(e.name ?? ''));
-    List<dynamic> response = await databaseClient.from('onlinetime').select().eq('date', DT.tibia.today());
-    Online result;
+    String today = DT.tibia.today();
+    Online? result;
+    int? credit;
 
     // Credit 5 minutes at most once per wall-clock 5-minute bucket. The
     // online job is scheduled every 5 minutes, but duplicate scheduler
@@ -1150,15 +1238,35 @@ class ETL implements IETL {
     final int bucket = tibiaBucketNow.hour * 12 + tibiaBucketNow.minute ~/ 5;
     _onlineCreditBucket = bucket;
 
-    if (response.isEmpty) {
+    // Accumulate in memory between polls instead of re-downloading
+    // today's onlinetime blob every 5 minutes. The cached accumulation
+    // is written through to Supabase on every poll (see
+    // _saveOnlineTimeToday), so a restart or the Tibia-day rollover
+    // misses the cache and resumes from the stored row, bucket
+    // included. A failed write leaves the cache ahead of the row by
+    // at most that poll's credit, which the bucket guard then keeps
+    // from being credited twice; the next successful write persists
+    // the full accumulation.
+    ({String date, Online online, int? bucket})? cached = _onlineTimeCache;
+    if (cached != null && cached.date == today) {
+      result = cached.online;
+      credit = cached.bucket == bucket ? 0 : 5;
+    } else {
+      List<dynamic> response =
+          await databaseClient.from('onlinetime').select('data').eq('date', today);
+      if (response.isNotEmpty) {
+        Map<String, dynamic> stored = response.first['data'] as Map<String, dynamic>;
+        credit = stored['last_credit_bucket'] == bucket ? 0 : 5;
+        result = Online.fromJson(stored);
+      }
+    }
+
+    if (result == null) {
       result = Online(list: onlineNow.list);
     } else {
-      Map<String, dynamic> stored = response.first['data'] as Map<String, dynamic>;
-      final int credit = stored['last_credit_bucket'] == bucket ? 0 : 5;
-      result = Online.fromJson(stored);
       for (OnlineEntry now in onlineNow.list) {
         if (result.list.any((OnlineEntry e) => e.name == now.name)) {
-          result.list.firstWhere((OnlineEntry e) => e.name == now.name).time += credit;
+          result.list.firstWhere((OnlineEntry e) => e.name == now.name).time += credit!;
           result.list.firstWhere((OnlineEntry e) => e.name == now.name).level = now.level;
         } else {
           if (credit == 0) now.time = 0;
@@ -1181,46 +1289,96 @@ class ETL implements IETL {
 
     result.list.sort(_compareTo);
     _onlineAddMissingRank(result);
+    _onlineTimeCache = (date: today, online: result, bucket: bucket);
     return result;
   }
 
-  Future<void> _saveOnlineTimePeriod(String table, Duration period) async {
-    Online? onlineTime = await _getOnlineTimePeriod(table, period);
-    if (onlineTime == null) return;
+  // Online-time period tables (last 7/30/365 days), derived from ONE
+  // range fetch of the onlinetime table instead of the old per-date
+  // loop, which downloaded up to 7 + 30 + 365 full `data` blobs once a
+  // day. Runs at most once per Tibia day in this process (the guard is
+  // keyed by the period row date, yesterday); a restart re-checks the
+  // small existence queries and only fetches when a period row is
+  // actually missing. A failure part-way leaves the guard unmarked, so
+  // the next poll saves only the still-missing periods.
+  Future<void> _saveOnlineTimePeriods() async {
+    String yesterday = DT.tibia.yesterday();
+    if (!_onlinePeriodsGuard.shouldRun(yesterday)) return;
 
-    Map<String, dynamic> values = <String, dynamic>{
-      'date': DT.tibia.yesterday(),
-      'data': onlineTime.toJson(),
-      'timestamp': DT.germany.timeStamp(),
+    const Map<String, int> periods = <String, int>{
+      'onlinetime-last7days': 7,
+      'onlinetime-last30days': 30,
+      'onlinetime-last365days': 365,
     };
-    await databaseClient.from(table).insert(values);
-    await databaseClient.from(table).delete().neq('date', DT.tibia.yesterday());
+    List<String> missing = <String>[
+      for (final String table in periods.keys)
+        if (!await _exists(table, <String, Object>{'date': yesterday})) table,
+    ];
+
+    if (missing.isNotEmpty) {
+      String today = DT.tibia.today();
+      ({String start, String end}) widest = onlinePeriodWindow(today, 365);
+      List<dynamic> rows = await databaseClient
+          .from('onlinetime')
+          .select('date,data')
+          .gte('date', widest.start)
+          .lte('date', widest.end)
+          .order('date', ascending: true);
+      List<({String date, Online online})> days = <({String date, Online online})>[
+        for (final dynamic row in rows)
+          (
+            date: row['date'].toString(),
+            online: Online.fromJson(row['data'] as Map<String, dynamic>),
+          ),
+      ];
+      for (final String table in missing) {
+        Online onlineTime = _aggregateOnlineTimePeriod(days, today, periods[table]!);
+        Map<String, dynamic> values = <String, dynamic>{
+          'date': yesterday,
+          'data': onlineTime.toJson(),
+          'timestamp': DT.germany.timeStamp(),
+        };
+        await databaseClient.from(table).insert(values);
+        await databaseClient.from(table).delete().neq('date', yesterday);
+      }
+    }
+    _onlinePeriodsGuard.markDone(yesterday);
   }
 
-  Future<Online?> _getOnlineTimePeriod(String table, Duration period) async {
-    if (await _exists(table, <String, Object>{'date': DT.tibia.yesterday()})) return null;
-
-    DateTime start = DT.tibia.now().subtract(period);
-    DateTime end = DT.tibia.now().subtract(Duration(days: 1));
-    Online result = Online(list: <OnlineEntry>[]);
-
-    for (String date in DT.tibia.range(start, end)) {
-      List<dynamic> response = await databaseClient.from('onlinetime').select().eq('date', date);
-
-      if (response.isNotEmpty) {
-        Online onlineTimeOnDate = Online.fromJson(response.first['data']);
-        for (OnlineEntry dayE in onlineTimeOnDate.list) {
-          if (result.list.any((OnlineEntry resultE) => resultE.name == dayE.name)) {
-            result.list.firstWhere((OnlineEntry resultE) => resultE.name == dayE.name).time += dayE.time;
-            result.list.firstWhere((OnlineEntry resultE) => resultE.name == dayE.name).level = dayE.level;
-            result.list.firstWhere((OnlineEntry resultE) => resultE.name == dayE.name).world = dayE.world;
-          } else {
-            result.list.add(dayE);
-          }
+  // Sums the fetched days inside the [periodDays] window (see
+  // onlinePeriodWindow for the preserved window semantics). Entries
+  // are copied before summing: the same fetched days feed all three
+  // periods, and mutating them would corrupt the wider periods.
+  // Level/world come from the latest day in the window, as before
+  // (rows arrive ordered by date).
+  Online _aggregateOnlineTimePeriod(
+    List<({String date, Online online})> days,
+    String today,
+    int periodDays,
+  ) {
+    Map<String?, OnlineEntry> byName = <String?, OnlineEntry>{};
+    for (final ({String date, Online online}) day in days) {
+      if (!inOnlinePeriodWindow(day.date, today, periodDays)) continue;
+      for (final OnlineEntry dayE in day.online.list) {
+        OnlineEntry? existing = byName[dayE.name];
+        if (existing == null) {
+          byName[dayE.name] = OnlineEntry(
+            rank: dayE.rank,
+            name: dayE.name,
+            level: dayE.level,
+            vocation: dayE.vocation,
+            world: dayE.world,
+            time: dayE.time,
+            isOnline: dayE.isOnline,
+          );
+        } else {
+          existing.time += dayE.time;
+          existing.level = dayE.level;
+          existing.world = dayE.world;
         }
       }
     }
-
+    Online result = Online(list: byName.values.toList());
     result.list.sort(_compareTo);
     _onlineAddMissingRank(result);
     return result;
